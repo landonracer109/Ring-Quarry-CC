@@ -84,6 +84,14 @@ sweeps() {
     echo "SIM_EVENTS=crash@$t SIM_DIGSLOT1=1 SIM_SEED=7 | 4 24 1"
     echo "SIM_EVENTS=all@$t SIM_SEED=8 | 4 24 1"
   done
+  # (restarts where the miner must trust that it never turned while mining)
+  echo "SIM_EVENTS=lane3@1027 SIM_SEED=5 | 4 24 1"
+  # crashes with full inventories, and near home with caves under the base
+  for x in 550:44:2 2420:42:2 2760:44:2 500:87:1 1040:83:1; do
+    IFS=: read -r t seed rings <<< "$x"
+    echo "SIM_EVENTS=crash@$t,crash@$((t + 200)) SIM_ORES=0.4 SIM_SPECIAL=0.03 SIM_SEED=$seed | 4 24 $rings"
+  done
+  for t in $(seq 117 183 2900); do echo "SIM_EVENTS=crash@$t SIM_ORES=0.4 SIM_SPECIAL=0.02 SIM_SEED=$((t % 23 + 100)) | 4 24 1"; done
   for t in 300 600; do echo "SIM_STOP=$t SIM_EVENTS=crash@$((t + 60)) SIM_AGAIN=3000 | 4 24 1"; done
 }
 

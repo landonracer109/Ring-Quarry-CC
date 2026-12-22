@@ -559,7 +559,7 @@ local function note_wall(e, y, n, name)
   end
 end
 
-local make_room -- (below)
+local make_room, dump_junk -- (below)
 
 -- Waits a while for something out of our hands; reports it the first time
 -- and every 10 minutes.
@@ -579,7 +579,8 @@ local function waiter(state, text)
 end
 
 -- Takes the block in direction dir away. Returns "empty" (and whether we
--- dug), "wall" (and its name) or "turtle".
+-- dug), "wall" (and its name), "turtle", or "full" (no room for the block,
+-- and we're on our way home already: go round it).
 local protected_fails = 0
 local function clear(dir)
   local digs, odd, dug = 0, 0, false
@@ -594,7 +595,10 @@ local function clear(dir)
     if kind == "turtle" then return "turtle", name end
     if kind ~= "solid" then return "wall", name end
     if not may_dig(e, y, n) then return "wall", name end
-    if free_slots() < 1 then make_room() end
+    if free_slots() < 1 then
+      if S.service then dump_junk() else make_room() end
+      if free_slots() < 1 then return "full", name end
+    end
     local ok, why = DIG[dir]()
     why = tostring(why)
     if ok then
@@ -708,6 +712,7 @@ local function step(dir, hurry)
         note_wall(e, y, n, name)
         if state then say(nil, "working") end
         return false, "wall"
+      elseif kind == "full" then return false, "busy"
       elseif kind == "turtle" or (kind == "empty" and not name and tries > 3) then
         -- another turtle, a mob or a player
         if hurry and blocked_for > 20 then return false, "busy" end
@@ -749,7 +754,7 @@ local function get_can(dir)
   tidy_can()
 end
 
-local function dump_junk()
+function dump_junk()
   if not S.can then return end
   local any = false
   for i = 1, 15 do
@@ -929,8 +934,9 @@ local function find_way(dist, te, ty, tn)
   end
 end
 
--- Goes to (te, ty, tn). false: there's no way (the target is a wall).
-local function go(te, ty, tn)
+-- Goes to (te, ty, tn). false: there's no way (the target is a wall), or
+-- more than max_walls blocks we may not dig were in the way.
+local function go(te, ty, tn, max_walls)
   prepare_ways()
   local dist, all = distance_field(te, tn), false
   local wait
@@ -964,7 +970,11 @@ local function go(te, ty, tn)
         end
         local ok, why = step(dir, true)
         if not ok then
-          if why == "busy" then busy[cell_id(c[1], c[2], c[3])] = os.clock() + 60 end
+          if why == "busy" then busy[cell_id(c[1], c[2], c[3])] = os.clock() + 60
+          elseif max_walls then
+            max_walls = max_walls - 1
+            if max_walls < 0 then return false end
+          end
           break
         end
       end
@@ -976,7 +986,50 @@ end
 -- Which way do we face? ------------------------------------------------------------------
 -- GPS tells where we are, not how we're turned. So after a restart we go one
 -- block forward or back and see where GPS puts us.
-local function find_facing(guess)
+local function try_facing(dir, anywhere)
+  local e, _, n = target(dir)
+  if not (anywhere or column_ok(e, n)) or not MOVE[dir]() then return false end
+  local e2, y2, n2 = gps_here()
+  for f = 0, 3 do
+    local s = dir == "f" and 1 or -1
+    if P.e + s * STEP[f][1] == e2 and P.n + s * STEP[f][2] == n2 then P.f = f end
+  end
+  if not column_ok(e2, n2) and MOVE[dir == "f" and "b" or "f"]() then return true end -- (back where we were)
+  P.e, P.y, P.n = e2, y2, n2
+  return true
+end
+
+-- Next to the control chunk (or the service turtle's columns) a wrong step
+-- could end in there, if there's a cave under the base. That side is solid
+-- nearly everywhere and the side across from it is dug out: look round on a
+-- few levels, and step to a side that's open here and was solid less often
+-- than the side across: 5 times less, or the best we have when we can't go on.
+local function step_away_from_base()
+  local solid = { [0] = 0, 0, 0, 0 }
+  local dir = P.y > -12 and "d" or "u"
+  for level = 1, 14 do
+    local open, best, lead = {}, nil, 0
+    for r = 0, 3 do
+      open[r] = not turtle.detect()
+      if not open[r] then solid[r] = solid[r] + 1 end
+      turtle.turnRight()
+    end
+    for r = 0, 3 do
+      local more = solid[(r + 2) % 4] - solid[r]
+      if open[r] and more > lead then best, lead = r, more end
+    end
+    local moved = lead < 5 and level < 14 and not (dir == "u" and P.y >= -1) and MOVE[dir]()
+    if moved then arrived(dir)
+    else
+      if not best then return false end
+      for _ = 1, best do turtle.turnRight() end
+      P.f = (P.f + best) % 4
+      return try_facing("f", true)
+    end
+  end
+end
+
+local function find_facing(guess, sure)
   P.f = guess or 0
   local near = false
   for f = 0, 3 do near = near or protected(P.e + STEP[f][1], P.n + STEP[f][2]) end
@@ -987,6 +1040,9 @@ local function find_facing(guess)
     if clear("d") == "empty" and turtle.down() then arrived("d") else return end
   end
   prepare_ways()
+  -- (sure: we were mining in our lane, where we never turn)
+  if near and sure and (try_facing("f") or try_facing("b")) then return end
+  if near and step_away_from_base() then return end
   -- First only where we think we may go, higher and higher up our own column.
   -- If that never works our guess is wrong: then any free spot will do (next
   -- to the control chunk we're below the surface now, where that's solid).
@@ -994,17 +1050,7 @@ local function find_facing(guess)
     for _ = 0, 24 do
       for _ = 1, 4 do
         for _, dir in ipairs({ "f", "b" }) do
-          local e, _, n = target(dir)
-          if (anywhere or column_ok(e, n)) and MOVE[dir]() then
-            local e2, y2, n2 = gps_here()
-            for f = 0, 3 do
-              local s = dir == "f" and 1 or -1
-              if P.e + s * STEP[f][1] == e2 and P.n + s * STEP[f][2] == n2 then P.f = f end
-            end
-            if not column_ok(e2, n2) and MOVE[dir == "f" and "b" or "f"]() then return end -- (back where we were)
-            P.e, P.y, P.n = e2, y2, n2
-            return
-          end
+          if try_facing(dir, anywhere) then return end
         end
         turtle.turnRight()
         P.f = (P.f + 1) % 4
@@ -1277,7 +1323,7 @@ local function mine()
       else
         local k, y = other_part(bottom, seen, tried)
         if not k then break end
-        go(G.cells[k][1], y, G.cells[k][2])
+        go(G.cells[k][1], y, G.cells[k][2], 12)
         if not lane_at(P.e, P.n) then to_first_column(top) end
         turn_to(j.d)
       end
@@ -1456,8 +1502,9 @@ local function main()
     j.walls = j.walls or {}
     G = nil
     build_lane()
-    if S.phase == "mining" and lane_at(P.e, P.n) then f = j.d end
-    find_facing(f)
+    local sure = S.phase == "mining" and lane_at(P.e, P.n)
+    if sure then f = j.d end
+    find_facing(f, sure)
     save()
     if S.phase == "mining" then
       local k = lane_at(P.e, P.n)
