@@ -112,7 +112,7 @@ without an error. It goes on when the chunk is loaded.
 
 ## Installing
 
-Everything is pinned to one commit, `3abd0a2e78a3682d0637caea01c903a54ddc431a`.
+Everything is pinned to one commit, `776d2500084f3abec3877be17bd2d93494b7192d`.
 
 **1. The four GPS computers.** On each one run `edit startup` and type this one
 line, with that computer's own world position (F3) in it. Save, then `reboot`.
@@ -124,11 +124,11 @@ shell.run("gps", "host", "100", "71", "-200")
 **2. The main computer:**
 
 ```bash
-wget https://raw.githubusercontent.com/landonracer109/Ring-Quarry-CC/3abd0a2e78a3682d0637caea01c903a54ddc431a/ControlCPU c
+wget https://raw.githubusercontent.com/landonracer109/Ring-Quarry-CC/776d2500084f3abec3877be17bd2d93494b7192d/ControlCPU c
 ```
 
 ```bash
-c install 3abd0a2e78a3682d0637caea01c903a54ddc431a
+c install 776d2500084f3abec3877be17bd2d93494b7192d
 ```
 
 ```bash
@@ -138,7 +138,7 @@ reboot
 **3. Every turtle**, standing on its own spot. First:
 
 ```bash
-wget https://raw.githubusercontent.com/landonracer109/Ring-Quarry-CC/3abd0a2e78a3682d0637caea01c903a54ddc431a/Join join
+wget https://raw.githubusercontent.com/landonracer109/Ring-Quarry-CC/776d2500084f3abec3877be17bd2d93494b7192d/Join join
 ```
 
 Then on a miner, with its own lane number (0 is the west end):
