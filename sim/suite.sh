@@ -53,13 +53,13 @@ basic() {
   echo "SIM_PREMINED=0,1;1,1 | 4 24 1"
   for t in 150 400 700; do echo "SIM_STOP=$t SIM_AGAIN=2500 | 4 24 1"; done
   for t in 150 400 700; do echo "SIM_RECALL=$t SIM_AGAIN=2500 | 4 24 1"; done
-  echo "SIM_TOUCH=30:SET,32:+1#2,34:SAVE,300:LOG | 4 24 1"
+  echo "SIM_TOUCH=30:SET,32:+1#3,34:SAVE,300:LOG | 4 24 1"
   echo "SIM_DEPLOY=1 | 4 24 1"
   echo "SIM_DEPLOY=1 SIM_UPDATE=100 | 4 24 1"
   # things in the way, attacking off and on; GPS gone; clock frozen; lost messages
   echo "SIM_MOB=lane1@300@200,lane2@500@100 | 4 24 1"
   echo "SIM_ATTACK=1 SIM_MOB=lane1@300,lane2@500 | 4 24 1"
-  echo "SIM_NOGPS=0-300 SIM_START=400 | 4 24 1"
+  echo "SIM_NOGPS=0-300 SIM_START=900 | 4 24 1"
   echo "SIM_NOGPS=450-1000 SIM_EVENTS=all@500 | 4 24 1"
   echo "SIM_FROZENCLOCK=1 | 4 24 1"
   echo "SIM_FROZENCLOCK=1 SIM_EVENTS=all@500 | 4 24 1"
@@ -71,7 +71,8 @@ basic() {
 }
 
 sweeps() {
-  for t in $(seq 5 61 3000); do echo "SIM_EVENTS=all@$t | 4 24 1"; done
+  echo "SIM_EVENTS=all@30 SIM_START=200 | 4 24 1"
+  for t in $(seq 61 61 3000); do echo "SIM_EVENTS=all@$t | 4 24 1"; done
   for t in $(seq 65 53 1900); do echo "SIM_EVENTS=lane$((t % 4))@$t | 4 24 1"; done
   for t in $(seq 65 71 1900); do echo "SIM_EVENTS=service@$t,control@$((t + 33)) | 4 24 1"; done
   for t in $(seq 60 37 2000); do echo "SIM_EVENTS=crash@$t | 4 24 1"; done

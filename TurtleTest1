@@ -198,6 +198,7 @@ local function status_sender()
       repeat
         local ev, id = os.pullEvent()
       until (ev == "timer" and id == timer) or ev == "wake_sender"
+      os.cancelTimer(timer)
     else
       wait_slot()
       send_status()
@@ -339,7 +340,10 @@ local function nap(seconds)
   local timer = seconds and os.startTimer(seconds)
   while true do
     local ev, id = os.pullEvent()
-    if ev == "inbox" then return true end
+    if ev == "inbox" then
+      if timer then os.cancelTimer(timer) end
+      return true
+    end
     if ev == "timer" and id == timer then return false end
   end
 end
@@ -792,6 +796,7 @@ local function prepare_ways()
   for _, j in ipairs(S.jobs) do
     for _, c in ipairs(lane_cells(j)) do slices[col(c[1], c[2])] = true end
   end
+  slices[col(P.e, P.n)] = true -- (wherever we are, we must be able to leave)
   for _, c in ipairs(S.open or {}) do open_set[c[1] .. "," .. c[2]] = true end
 end
 
@@ -804,13 +809,15 @@ end
 local function floor_y() return BOTTOM - origin.y end
 local function travel_y() return math.max(-(2 + LANE), floor_y() + 6) end
 
--- blocks from each column to the target's, over columns we may use
-local function distance_field(te, tn)
+-- blocks from each column to the target's, over columns we may use (all of
+-- them, or only as far as we are plus a bit for a way round something)
+local function distance_field(te, tn, all)
   local dist = { [col(te, tn)] = 0 }
-  local list, i = { { te, tn } }, 1
+  local list, i, here = { { te, tn } }, 1, col(P.e, P.n)
   while list[i] do
     local e, n = list[i][1], list[i][2]
     local d = dist[col(e, n)] + 1
+    if not all and dist[here] and d > dist[here] + 6 then break end
     for f = 0, 3 do
       local e2, n2 = e + STEP[f][1], n + STEP[f][2]
       local c = col(e2, n2)
@@ -906,14 +913,20 @@ end
 -- Goes to (te, ty, tn). false: there's no way (the target is a wall).
 local function go(te, ty, tn)
   prepare_ways()
-  local dist = distance_field(te, tn)
+  local dist, all = distance_field(te, tn), false
   local wait
   while not (P.e == te and P.y == ty and P.n == tn) do
     local way = find_way(dist, te, ty, tn)
-    if not way then
+    if not way and not all then
+      all, dist = true, distance_field(te, tn, true)
+    elseif not way then
       local k = lane_at(te, tn)
       if far_walls[cell_id(te, ty, tn)] or (k and G.c[code(k, ty)] == 2) then return false end
       if not next(busy) then return false end
+      -- Somebody stands where we have to go, maybe wanting our spot: get out
+      -- of the way, to our own depth, and try again from there.
+      local dir = P.y > travel_y() and "d" or "u"
+      while P.y ~= travel_y() and step(dir, true) do end
       wait = wait or waiter("blocked", "Something is in my way. Waiting for it to move.")
       wait()
       busy = {}
@@ -951,20 +964,24 @@ local function find_facing(guess)
   if near and P.y >= 0 then
     -- next to the control chunk's open row: look for it one block lower,
     -- where that's solid
-    if P.e == LANE and P.n == 0 and look("d") ~= "air" then return end -- (never left home)
+    if P.e == LANE and P.n == 0 and look("d") ~= "air" then P.f = 0 return end -- (never left home)
     if clear("d") == "empty" and turtle.down() then arrived("d") else return end
   end
   prepare_ways()
   for _ = 0, 24 do
-    for _ = 1, 4 do
+    for turn = 1, 8 do
+      -- first only where we think we may go; if that fails, our guess may be
+      -- wrong: any free spot will do (below the surface, where the control
+      -- chunk is solid)
       for _, dir in ipairs({ "f", "b" }) do
         local e, _, n = target(dir)
-        if column_ok(e, n) and MOVE[dir]() then
+        if (column_ok(e, n) or (turn > 4 and P.y < 0)) and MOVE[dir]() then
           local e2, y2, n2 = gps_here()
           for f = 0, 3 do
             local s = dir == "f" and 1 or -1
             if P.e + s * STEP[f][1] == e2 and P.n + s * STEP[f][2] == n2 then P.f = f end
           end
+          if not column_ok(e2, n2) and MOVE[dir == "f" and "b" or "f"]() then return end -- (back where we were)
           P.e, P.y, P.n = e2, y2, n2
           return
         end
@@ -1046,7 +1063,7 @@ end
 local AROUND = { { "f", 1, 0 }, { "d", 0, -1 }, { "u", 0, 1 }, { "b", -1, 0 } }
 local LOOK_ORDER = { { "u", 0, 1 }, { "d", 0, -1 }, { "f", 1, 0 } }
 
-local function next_block(bottom, goal)
+local function next_block(bottom)
   local c, K = G.c, #G.cells
   local k0 = lane_at(P.e, P.n)
   local list, i = { { k0, P.y } }, 1
@@ -1055,12 +1072,9 @@ local function next_block(bottom, goal)
     local at = list[i]
     local k, y = at[1], at[2]
     local dir
-    if goal then dir = goal(k, y)
-    else
-      for _, l in ipairs(LOOK_ORDER) do
-        local k2, y2 = k + l[2], y + l[3]
-        if k2 <= K and y2 <= 0 and y2 >= bottom and not c[code(k2, y2)] then dir = l[1] break end
-      end
+    for _, l in ipairs(LOOK_ORDER) do
+      local k2, y2 = k + l[2], y + l[3]
+      if k2 <= K and y2 <= 0 and y2 >= bottom and not c[code(k2, y2)] then dir = l[1] break end
     end
     if dir then
       local way = {}
@@ -1077,6 +1091,26 @@ local function next_block(bottom, goal)
     end
     i = i + 1
   end
+  return nil, nil, seen
+end
+
+-- Nothing left to do from where we are. But a part of the lane we were in
+-- before may be cut off from here (walls): a spot there with work left.
+local function other_part(bottom, seen, tried)
+  for y = 0, bottom, -1 do
+    for k = 1, #G.cells do
+      local id = code(k, y)
+      if G.c[id] == 1 and not seen[id] and not tried[id] then
+        for _, l in ipairs(LOOK_ORDER) do
+          local k2, y2 = k + l[2], y + l[3]
+          if k2 <= #G.cells and y2 <= 0 and y2 >= bottom and not G.c[code(k2, y2)] then
+            tried[id] = true
+            return k, y
+          end
+        end
+      end
+    end
+  end
 end
 
 local function walk(way)
@@ -1084,6 +1118,15 @@ local function walk(way)
     if not step(dir) then return false end
   end
   return true
+end
+
+-- To our lane's first column: just above row `top` if we can, else higher
+-- up, else (at the surface) lower down.
+local function to_first_column(top)
+  local first = G.cells[1]
+  for y = math.min(top + 1, 0), 0 do if go(first[1], y, first[2]) then return true end end
+  for y = math.min(top, -1), floor_y() + 1, -1 do if go(first[1], y, first[2]) then return true end end
+  return false
 end
 
 local function check_supplies()
@@ -1164,9 +1207,15 @@ end
 
 local function chunk_done()
   local j = job()
-  S.phase, S.left = "wait", {}
+  S.left = {}
   S.line[#S.line + 1] = { t = world_seconds(), seq = j.seq, pass = "done" }
   keep_line()
+  if S.jobs[S.cur + 1] then -- (after a crash: the chunk we were in is next)
+    S.cur, S.phase, S.pass = S.cur + 1, "to_chunk", 1
+    save()
+    return
+  end
+  S.phase = "wait"
   save()
   -- the blocks we left standing, once more (a message may have been lost)
   local p = want_pending()
@@ -1189,18 +1238,25 @@ local function mine()
     local bottom = top - 2
     start_pass()
     -- each pass starts at the lane's first column
-    if S.pass > 1 then
-      for y = top + 1, 0 do
-        local way = next_block(bottom, function(k, y2) return k == 1 and y2 == y end)
-        if way then walk(way) break end
-      end
+    if not to_first_column(top) and not lane_at(P.e, P.n) then
+      say("I can't get back into my lane: something I may not dig is in the way.")
+      return chunk_done()
     end
+    turn_to(j.d)
+    local tried = {}
     while true do
       check_orders(false)
       check_supplies()
-      local way, dir = next_block(bottom)
-      if not way then break end
-      if walk(way) then work(dir) end
+      local way, dir, seen = next_block(bottom)
+      if way then
+        if walk(way) then work(dir) end
+      else
+        local k, y = other_part(bottom, seen, tried)
+        if not k then break end
+        go(G.cells[k][1], y, G.cells[k][2])
+        if not lane_at(P.e, P.n) then to_first_column(top) end
+        turn_to(j.d)
+      end
     end
     local deeper, left = false, {}
     for k = 1, #G.cells do
@@ -1226,11 +1282,7 @@ local function to_chunk()
     if fuel_level() < fuel_home() then S.service = true return end
   end
   -- in at the top of the first column, or as high as it goes
-  local first, inside = G.cells[1], false
-  for y = 0, floor_y() + 1, -1 do
-    if go(first[1], y, first[2]) then inside = true break end
-  end
-  if not inside then
+  if not to_first_column(0) then
     say("I can't get into chunk (" .. j.a .. "," .. j.b .. "): something I may not dig is in the way.")
     return chunk_done()
   end
@@ -1240,9 +1292,6 @@ local function to_chunk()
     G = nil
     build_lane()
     G.c[code(lane_at(P.e, P.n), P.y)] = 1
-    -- (back to the top: what we came through is empty)
-    if not go(first[1], 0, first[2]) then go(first[1], -1, first[2]) end
-    turn_to(j.d)
   end
   S.phase = "mining"
 end
@@ -1272,14 +1321,7 @@ local function activity()
     go_home()
     get_service()
     S.service = nil
-    if S.phase == "mining" then
-      say(nil, "back to work")
-      local first = G.cells[1]
-      for y = 0, floor_y() + 1, -1 do
-        if G.c[code(1, y)] == 1 and go(first[1], y, first[2]) then break end
-      end
-      turn_to(job().d)
-    end
+    if S.phase == "mining" then say(nil, "back to work") end
     return
   end
   if S.phase == "to_chunk" then to_chunk()
@@ -1296,7 +1338,8 @@ end
 -- After a crash the world is older than our notes. S.line has when we
 -- started what: go back to what we were doing at the world's time.
 local function roll_back()
-  local now = world_seconds()
+  -- (the time at our boot, less a bit: the world may have run a little before)
+  local now = world0 - 5
   if not S.t or now >= S.t then return end
   local at
   for i, l in ipairs(S.line) do if l.t <= now then at = i end end
@@ -1320,7 +1363,7 @@ local function roll_back()
   while S.line[at or 0] and #S.line > (at or 0) do table.remove(S.line) end
   S.service = nil
   if S.finish then S.stop, S.finish = nil, nil end
-  say("The world is older than my notes (a crash): going back to pass " .. tostring(S.pass) .. ".")
+  if world0 < S.t then say("The world is older than my notes (a crash): going back to pass " .. tostring(S.pass) .. ".") end
 end
 
 local function run()
@@ -1376,7 +1419,7 @@ local function main()
   end
   P = { e = x - origin.x, y = y - origin.y, n = origin.z - z, f = 0 }
   local home = P.e == LANE and P.y == 0 and P.n == 0
-  if done and done.jobs and (world_seconds() < done.t or not home) then S = done end
+  if done and done.jobs and (world0 < done.t or not home) then S = done end
   if S then
     service_id = S.service_id
     say(nil, "restarted")
@@ -1395,15 +1438,6 @@ local function main()
       local k = lane_at(P.e, P.n)
       if k and P.y <= 0 then G.c[code(k, P.y)] = 1
       else S.service = S.service or fuel_level() < fuel_home() or nil end
-      if not k then
-        -- (we were on our way home or back)
-        local ok, err = pcall(function()
-          for y2 = 0, floor_y() + 1, -1 do
-            if G.c[code(1, y2)] == 1 and go(G.cells[1][1], y2, G.cells[1][2]) then break end
-          end
-        end)
-        if not ok and err ~= AGAIN then error(err, 0) end
-      end
     end
     run()
   elseif not home then

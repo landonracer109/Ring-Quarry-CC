@@ -262,6 +262,7 @@ end
 -- State ---------------------------------------------------------------------
 local miners = {}        -- [lane] = { id=, home=, pos=, status=, chunk=, pass=, y=, fuel=, seen=, order= }
 local done = {}          -- [lane] = last chunk that lane finished
+local redo = {}          -- chunks some lane does again after a crash
 local started = false
 local started_at
 local stop_requested, recalled = false, false
@@ -280,6 +281,7 @@ if resumed then
   if started then
     chunks, current_chunk, done = resumed.chunks, resumed.current_chunk, resumed.done or {}
     stop_requested, recalled, finished = resumed.stop_requested, resumed.recalled, resumed.finished
+    for _, j in ipairs(resumed.redo or {}) do redo[j] = true end
     started_at = os.clock() - (resumed.elapsed or 0)
   end
   for lane, l in pairs(resumed.lanes or {}) do
@@ -295,12 +297,13 @@ local function save_run() run_changed = true end
 local function write_run()
   run_changed = false
   run_seq = run_seq + 1
-  local lanes = {}
+  local lanes, again = {}, {}
   for lane, m in pairs(miners) do lanes[lane] = { id = m.id, home = m.home, pos = m.pos } end
+  for j in pairs(redo) do again[#again + 1] = j end
   write_file(RUN_FILES[run_seq % 2 + 1], textutils.serialize({
     seq = run_seq, chunks = chunks, depth = depth, started = started, service = service.id,
     elapsed = started_at and (os.clock() - started_at) or 0, current_chunk = current_chunk,
-    stop_requested = stop_requested, recalled = recalled, finished = finished, lanes = lanes, done = done,
+    stop_requested = stop_requested, recalled = recalled, finished = finished, lanes = lanes, done = done, redo = again,
   }, { compact = true }))
 end
 
@@ -931,6 +934,7 @@ local function open_list()
     a, b = tonumber(a), tonumber(b)
     if ring_of(a, b) <= chunks then list[#list + 1] = { a, b } end
   end
+  for j in pairs(redo) do list[#list + 1] = { plan[j].a, plan[j].b } end
   return list
 end
 
@@ -978,7 +982,18 @@ end
 
 -- If every lane has done its part, the chunk is finished: on to the next.
 local function advance()
-  if finished or not started then return end
+  if not started then return end
+  for j in pairs(redo) do
+    local all = true
+    for lane in pairs(miners) do if (done[lane] or 0) < j then all = false end end
+    if all then
+      redo[j] = nil
+      mined[ckey(plan[j].a, plan[j].b)] = true
+      save_map()
+      save_run()
+    end
+  end
+  if finished then return end
   local c = plan[current_chunk]
   for lane in pairs(miners) do
     if (done[lane] or 0) < current_chunk then return end
@@ -1025,7 +1040,7 @@ function do_start()
   local j = next_unfinished(0)
   if not j then return refuse("rings 1-" .. chunks .. " are finished. Mine more rings, or START OVER (SET).") end
   started, started_at = true, os.clock()
-  stop_requested, recalled, finished, done, panel = false, false, false, {}, nil
+  stop_requested, recalled, finished, done, redo, panel = false, false, false, {}, {}, nil
   local lanes = sorted_lanes()
   add_log("control", string.format("Started %d lanes: rings 1-%d. All %d chunks (%dx%d) must be force-loaded.",
     #lanes, chunks, need, 2 * chunks + 1, 2 * chunks + 1))
@@ -1174,14 +1189,19 @@ local function miner_status(sender, msg)
     -- (after a crash a miner can be back in a chunk it had finished)
     if not seq and type(msg.seq) == "number" and started and (done[lane] or 0) >= msg.seq then
       done[lane] = msg.seq - 1
+      for j = math.max(1, msg.seq), current_chunk do
+        local id = ckey(plan[j].a, plan[j].b)
+        if mined[id] then mined[id], redo[j] = nil, true end
+      end
+      save_map()
       save_run()
     end
+    if seq then advance() end
     if msg.stopping then -- on its way home
     elseif not started then if seq then send_stop(lane) end
     elseif stop_requested or finished then
       if stop_requested or seq then send_stop(lane) end
-    elseif seq and seq < current_chunk then send_next_chunk(lane)
-    elseif seq then advance() end
+    elseif seq and seq < current_chunk and not m.order then send_next_chunk(lane) end
   end
   check_all_home()
 end

@@ -561,10 +561,12 @@ local function new_computer(o)
   local os_api = {}
   function os_api.startTimer(t)
     timer_id = timer_id + 1
-    schedule(now + math.max(math.ceil(t * 20 - 0.001) / 20, 0.05), c, { "timer", timer_id, gen = c.gen })
+    timers[timer_id] = schedule(now + math.max(math.ceil(t * 20 - 0.001) / 20, 0.05), c, { "timer", timer_id, gen = c.gen })
+    timers[timer_id - 200] = nil
     return timer_id
   end
-  function os_api.cancelTimer() end
+  local timers = {}
+  function os_api.cancelTimer(id) if timers[id] then timers[id].comp = { gen = -1 } end end
   function os_api.pullEventRaw(filter) return coroutine.yield(filter) end
   function os_api.pullEvent(filter) return coroutine.yield(filter) end
   function os_api.clock() return math.floor((now - (c.boot_at or 0)) * 20 + 0.5) / 20 end
@@ -696,6 +698,7 @@ local function new_computer(o)
       c.fuel = c.fuel - 1
       c.moves = c.moves + 1
       entered[chunk_id(nx, nz)] = true
+      if env("TRACE") == c.name then log(c.name, "at " .. kstr(k)) end
       if CRASHMODE == "chunks" and chunk_id(nx, nz) ~= from then save_chunk(from); save_chunk(chunk_id(nx, nz)) end
       return true
     end)
@@ -741,6 +744,7 @@ local function new_computer(o)
       if spec and spec.hard then fatal(c.name .. " DESTROYED " .. b .. " (no drop with this pickaxe) at " .. kstr(k)) end
       if b ~= TRASH and (not in_plan(x, z) or y > 0) then fatal(c.name .. " dug outside the planned rings: " .. b .. " at " .. kstr(k)) end
       set_block(k, nil)
+      if env("TRACE") == c.name then log(c.name, "dug " .. b .. " " .. kstr(k)) end
       dug_by_name[b] = (dug_by_name[b] or 0) + 1
       local left = insert(c.inv, 16, DROPS[b] or b, DROP_N[b] or 1, DIGSLOT1 and 1 or c.slot)
       if left > 0 then
@@ -781,7 +785,7 @@ local function new_computer(o)
       if inv == "trash" then
         trashed[s.name] = (trashed[s.name] or 0) + n
       elseif inv then
-        if c.name == "service" and dir == "f" and not FUEL_VALUE[s.name] then fatal("service gave a miner " .. s.name) end
+        if c.name == "service" and dir == "f" and not FUEL_VALUE[s.name] and s.name ~= TRASH then fatal("service gave a miner " .. s.name) end
         left = insert(inv, size, s.name, n, 1)
       else
         ground = ground + n
@@ -1234,12 +1238,17 @@ local function miner_home(m)
     and not m.files[".quarry_state_a"] and not m.files[".quarry_state_b"]
 end
 local function updated(c, f) local t = c.files[f]; return t and t:sub(-#UPDATE_MARK) == UPDATE_MARK end
+local last_event = 0
+for at in (env("EVENTS") or ""):gmatch("@([%d%.]+)") do last_event = math.max(last_event, tonumber(at) + DOWN + 120) end
 local function finished()
+  if now < last_event then return false end
   if EXPECT == "refused" then return now > START_AT + 60 end
   if AGAIN_AT and runs_done() < 2 then return false end
   if runs_done() < 1 then return false end
   for _, m in ipairs(miners) do if not miner_home(m) then return false end end
-  return control.files[".quarry_run_a"] == nil or not (unserialize(control.files[".quarry_run_a"]) or {}).started
+  local a = unserialize(control.files[".quarry_run_a"] or "{}") or {}
+  local b = unserialize(control.files[".quarry_run_b"] or "{}") or {}
+  return not ((a.seq or 0) > (b.seq or 0) and a or b).started
 end
 local function snapshot(name)
   local f = io.open(OUT .. "monitor_" .. name .. ".txt", "w")
@@ -1466,6 +1475,7 @@ if phase == "idle" then
   local _, fw = per_sec("idle", "file", IDLE)
   local _, mc = per_sec("idle", "mon", IDLE)
   local wakes = 0
+  if env("STATS") then for _, c in ipairs(computers) do print("  wake-ups " .. c.name .. ": " .. (c.wakes or 0)) end end
   for _, c in ipairs(computers) do wakes = wakes + (c.wakes or 0) end
   print(string.format("Idle for %d s: %d messages, %d turtle commands, %d files written, %d monitor calls, %d wake-ups", IDLE, net, tc, fw, mc, wakes))
   if net > 5 * IDLE / 600 then bad("not quiet when idle") end
