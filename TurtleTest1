@@ -178,6 +178,7 @@ local function send_status()
   local j = job()
   local msg = { cmd = "status", id = LANE, state = p.state or last_state, texts = p.texts, ver = VERSION,
     version = MY_SUM, hello = p.hello, skipped = skipped, got = last_order, running = S and true or nil,
+    seq = j and j.seq, stopping = S and S.stop or nil,
     chunk_done = j and S.phase == "wait" and j.seq or nil,
     info = { fuel = turtle.getFuelLevel(), trash = S and S.can, y = P and P.y,
       pass = j and S.phase == "mining" and S.pass or nil, chunk = j and (j.a .. "," .. j.b) or nil,
@@ -300,8 +301,10 @@ local function take_order(sender, msg)
     else tell("now", true) end
   elseif msg.cmd == "stop" or msg.cmd == "recall" then
     if not S then tell("hello", {}) return end
+    -- (finish: the run is complete, but we may be redoing a chunk after a crash)
+    if msg.finish and S.phase ~= "wait" then tell("now", true) return end
     local news = not S.stop or (msg.cmd == "recall" and not S.recall)
-    S.stop, S.open = true, msg.open or S.open
+    S.stop, S.finish, S.open = true, msg.finish, msg.open or S.open
     if msg.cmd == "recall" then S.recall = true end
     if news then
       save()
@@ -1316,6 +1319,7 @@ local function roll_back()
   else use(l.seq, at and l.pass or 1, at and l.left) end
   while S.line[at or 0] and #S.line > (at or 0) do table.remove(S.line) end
   S.service = nil
+  if S.finish then S.stop, S.finish = nil, nil end
   say("The world is older than my notes (a crash): going back to pass " .. tostring(S.pass) .. ".")
 end
 

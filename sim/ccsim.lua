@@ -6,6 +6,7 @@
 --   lanes = chunk size too (4 = 4 lanes in 4x4 chunks; 16 = the real thing)
 --   depth = blocks from the home row down to the bedrock floor (128 = y 64 to -64)
 
+-- (helpers are globals: LuaJIT allows only 60 outside locals in one function)
 local bit = require("bit")
 if os.getenv("SIM_NOJIT") then jit.off() end
 
@@ -31,8 +32,8 @@ end, "", 1e5)
 ---------------------------------------------------------------------------
 -- Settings
 ---------------------------------------------------------------------------
-local function env(name) local v = os.getenv("SIM_" .. name); if v and v ~= "" then return v end end
-local function envn(name, default) return tonumber(env(name)) or default end
+function env(name) local v = os.getenv("SIM_" .. name); return v ~= "" and v or nil end
+function envn(name, default) return tonumber(env(name)) or default end
 
 local LANES = tonumber(arg[1]) or 4
 local SIZE = LANES                 -- blocks per chunk side
@@ -74,8 +75,8 @@ local queue, qhead, qseq = {}, 1, 0
 local fatal_errors = {}
 local logf = assert(io.open(OUT .. "sim.log", "w"))
 
-local function log(who, text) logf:write(string.format("[%8.2f] %-8s %s\n", now, who, text)) end
-local function fatal(text)
+function log(who, text) logf:write(string.format("[%8.2f] %-8s %s\n", now, who, text)) end
+function fatal(text)
   fatal_errors[#fatal_errors + 1] = string.format("t=%.1f %s", now, text)
   log("FATAL", text)
 end
@@ -118,7 +119,7 @@ end
 local KINDS = { "net", "recv", "mon", "file", "turtle" }
 local phase = "before" -- before the run / run / idle
 local stats = {}       -- [phase][kind] = { total=, per={}, by={ [who]=n } }
-local function count(who, kind, n)
+function count(who, kind, n)
   stats[phase] = stats[phase] or {}
   local s = stats[phase][kind]
   if not s then s = { total = 0, per = {}, by = {} }; stats[phase][kind] = s end
@@ -135,18 +136,18 @@ local http_gets, http_unpinned = {}, 0
 ---------------------------------------------------------------------------
 -- World: made up on the fly from a hash; only changes are stored
 ---------------------------------------------------------------------------
-local function key(x, y, z) return ((x + 512) * 1024 + (z + 512)) * 1024 + (y + 512) end
-local function unkey(k)
+function key(x, y, z) return ((x + 512) * 1024 + (z + 512)) * 1024 + (y + 512) end
+function unkey(k)
   local y = k % 1024; k = (k - y) / 1024
   local z = k % 1024
   return (k - z) / 1024 - 512, y - 512, z - 512
 end
-local function kstr(k) return string.format("%d,%d,%d", unkey(k)) end
+function kstr(k) return string.format("%d,%d,%d", unkey(k)) end
 local function chunk_ab(x, z) return math.floor(x / SIZE), math.floor(z / SIZE) + 1 end
 local function ring_of(a, b) return math.max(math.abs(a), math.abs(b)) end
-local function chunk_id(x, z) local a, b = chunk_ab(x, z); return a .. "," .. b end
+function chunk_id(x, z) local a, b = chunk_ab(x, z); return a .. "," .. b end
 
-local function hash(x, y, z, salt)
+function hash(x, y, z, salt)
   local h = bit.tobit(x * 73856093)
   h = bit.bxor(h, bit.tobit(y * 19349663))
   h = bit.bxor(h, bit.tobit(z * 83492791))
@@ -188,10 +189,10 @@ local FLUID = { ["minecraft:water"] = true, ["minecraft:lava"] = true }
 local FALLS = { ["minecraft:gravel"] = true, ["minecraft:sand"] = true }
 local CONTAINER = { ["minecraft:chest"] = true }
 
-local function in_control(x, z) return x >= 0 and x < SIZE and z < 0 and z >= -SIZE end
+function in_control(x, z) return x >= 0 and x < SIZE and z < 0 and z >= -SIZE end
 -- never dug or entered by a miner: control chunk, service home and marker columns
-local function protected(x, z) return in_control(x, z) or (x == -1 and (z == -1 or z == 0)) end
-local function in_plan(x, z)
+function protected(x, z) return in_control(x, z) or (x == -1 and (z == -1 or z == 0)) end
+function in_plan(x, z)
   local r = ring_of(chunk_ab(x, z))
   return r >= 1 and r <= RINGS and not protected(x, z)
 end
@@ -234,13 +235,13 @@ local function gen(x, y, z)
 end
 
 local blocks = {} -- [key] = name or false (air): what differs from gen
-local function get_block(k)
+function get_block(k)
   local b = blocks[k]
   if b ~= nil then return b or nil end
   return gen(unkey(k))
 end
 local undo = {}   -- [chunk id] = { [key] = old }: since that chunk was last saved
-local function set_block(k, v)
+function set_block(k, v)
   local x, _, z = unkey(k)
   local ch = chunk_id(x, z)
   local u = undo[ch]
@@ -256,7 +257,7 @@ local unloaded = {}
 for a, b, t1, t2 in (env("UNLOADED") or ""):gmatch("(%-?%d+),(%-?%d+)@(%d+)%-(%d+)") do
   unloaded[#unloaded + 1] = { ch = a .. "," .. b, from = tonumber(t1), to = tonumber(t2) }
 end
-local function is_loaded(x, z)
+function is_loaded(x, z)
   local a, b = chunk_ab(x, z)
   if ring_of(a, b) > RINGS then return false end
   for _, u in ipairs(unloaded) do
@@ -267,7 +268,7 @@ end
 
 -- Inventories: CC's InventoryUtil.storeItems: from `start`, wrapping round,
 -- into the first empty or matching slot
-local function insert(inv, size, name, n, start)
+function insert(inv, size, name, n, start)
   for k = 0, size - 1 do
     local i = (start - 1 + k) % size + 1
     local s = inv[i]
@@ -284,7 +285,7 @@ local function insert(inv, size, name, n, start)
   end
   return n
 end
-local function copy_inv(inv)
+function copy_inv(inv)
   local t = {}
   for i, st in pairs(inv) do t[i] = { name = st.name, count = st.count } end
   return t
@@ -309,7 +310,7 @@ local function output_gone() return no1 and now >= tonumber(no1) and now < tonum
 ---------------------------------------------------------------------------
 -- textutils, like CC: Tweaked's (repeated tables are an error)
 ---------------------------------------------------------------------------
-local function serialize(v, opts, seen)
+function serialize(v, opts, seen)
   local t = type(v)
   seen = seen or {}
   if t == "table" then
@@ -327,13 +328,13 @@ local function serialize(v, opts, seen)
   elseif t == "boolean" or t == "nil" then return tostring(v) end
   error("Cannot serialize type " .. t, 0)
 end
-local function unserialize(text)
+function unserialize(text)
   local fn = load("return " .. text, "unserialize", "t", {})
   if not fn then return nil end
   local ok, r = pcall(fn)
   if ok then return r end
 end
-local function deepcopy(v)
+function deepcopy(v)
   if type(v) ~= "table" then
     if type(v) == "function" then return nil end
     return v
@@ -354,7 +355,7 @@ do local i = 0; for _, n in ipairs({ "white", "orange", "magenta", "lightBlue", 
   "lightGray", "cyan", "purple", "blue", "brown", "green", "red", "black" }) do HEX[COLORS[n]] = string.format("%x", i); i = i + 1 end end
 
 local redraw = { last = -math.huge, too_soon = 0, wasted = 0, batches = 0, rows = 0 }
-local function make_monitor(bw, bh)
+function make_monitor(bw, bh)
   local m, scale, w, h = {}, 1, 0, 0
   local buf, cx, cy, fg, bg = {}, 1, 1, "0", "f"
   local touched, cleared = {}, false -- rows written in this batch: [y] = the row before
@@ -448,7 +449,7 @@ local computers, by_name = {}, {}
 local DIRS = { [0] = { 0, 1 }, [1] = { 1, 0 }, [2] = { 0, -1 }, [3] = { -1, 0 } }
 local KEYS = { enter = 257, s = 83, q = 81, u = 85, c = 67, l = 76 }
 
-local function read_host(name)
+function read_host(name)
   local h = assert(io.open("../" .. name, "rb"))
   local text = h:read("*a")
   h:close()
@@ -478,7 +479,7 @@ local save_chunk         -- (below)
 
 -- gravel and sand: fall into an emptied cell a moment later
 local WORLD = { name = "WORLD" }
-local function settle(k)
+function settle(k)
   local x, y, z = unkey(k)
   schedule(now + 0.3, WORLD, { function()
     local low = y
@@ -498,7 +499,7 @@ local function settle(k)
   end })
 end
 
-local function make_parallel(os_api)
+function make_parallel(os_api)
   local function run_until(routines, limit)
     local filters, event, living, n = {}, {}, #routines, #routines
     while true do
@@ -536,7 +537,7 @@ for i = 1, 4 do GPS_HOSTS[i] = { name = "gps" .. i } end
 local ng1, ng2 = (env("NOGPS") or ""):match("^(%d+)%-(%d+)$")
 
 -- every radio transmission: nobody may send twice within a second
-local function transmitted(c, what)
+function transmitted(c, what)
   count(c.name, "net")
   if c.last_net and now - c.last_net < 0.99 then
     fatal(string.format("%s sent %s only %.2f s after its last message (%s)", c.name, what, now - c.last_net, c.last_what))
