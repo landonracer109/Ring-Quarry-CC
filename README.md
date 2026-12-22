@@ -190,8 +190,8 @@ no run is on. Your settings and `lists` stay.
 If something goes wrong, press **LOG**. It uploads all logs to paste.rs, a public
 website, and shows the address. The logs hold coordinates.
 
-**How long it takes** (simulated): about 20 minutes per chunk at 40 layers deep,
-so roughly an hour per chunk from Y = 64.
+**How long it takes** (simulated): from Y = 64, about 50 minutes per chunk, 6.5 hours
+for ring 1. At 40 layers deep about 18 minutes per chunk.
 
 ## The dashboard
 
