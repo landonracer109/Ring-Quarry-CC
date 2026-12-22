@@ -168,6 +168,8 @@ local function tell(key, value)
   os.queueEvent("wake_sender")
 end
 
+local walls_of -- (with the mining code below)
+
 local function send_status()
   local p = pending or { texts = {}, skipped = {} }
   pending = nil
@@ -176,6 +178,9 @@ local function send_status()
   while #skipped < 25 and #p.skipped > 0 do skipped[#skipped + 1] = table.remove(p.skipped, 1) end
   if #p.skipped > 0 then want_pending().skipped, pending.now = p.skipped, true end
   local j = job()
+  -- with "chunk done" goes every block we left standing in it (a report
+  -- may have got lost)
+  if j and S.phase == "wait" and j.walls then skipped = walls_of(j) end
   local msg = { cmd = "status", id = LANE, state = p.state or last_state, texts = p.texts, ver = VERSION,
     version = MY_SUM, hello = p.hello, skipped = skipped, got = last_order, running = S and true or nil,
     seq = j and j.seq, stopping = S and S.stop or nil,
@@ -265,6 +270,7 @@ do local l = read_table(LISTS_FILE); if l then use_lists(l) end end
 local AGAIN = {}          -- error(AGAIN): drop everything and look at S again
 local interrupt = false
 local new_run, serviced, service_back = nil, nil, false
+local ask_no = 0 -- (the number of our last service request)
 local registered = false
 local service_id
 local upload_log -- (below)
@@ -275,7 +281,7 @@ local function take_order(sender, msg)
     if S then tell("now", true) else tell("hello", { pos = origin and { x = origin.x + LANE, y = origin.y, z = origin.z } }) end
     return
   elseif msg.cmd == "serviced" then
-    if msg.id == LANE then serviced = msg; service_id = sender end
+    if msg.id == LANE and msg.ask == ask_no then serviced = msg; service_id = sender end
     return
   elseif msg.cmd == "service" then
     if msg.boot then service_id, service_back = sender, true end
@@ -620,7 +626,20 @@ local function clear(dir)
 end
 
 local function arrived(dir)
+  local e, n = P.e, P.n
   P.e, P.y, P.n = target(dir)
+  if P.unsure and (dir == "f" or dir == "b") then
+    local e2, y2, n2 = gps_here()
+    local s = dir == "f" and 1 or -1
+    P.unsure = nil
+    if e2 ~= P.e or n2 ~= P.n then
+      for f = 0, 3 do
+        if e + s * STEP[f][1] == e2 and n + s * STEP[f][2] == n2 then P.f = f end
+      end
+      P.e, P.y, P.n, G = e2, y2, n2, nil
+      error(AGAIN, 0) -- (we faced another way than we thought: start over from here)
+    end
+  end
   local k = lane_at(P.e, P.n)
   if k and P.y <= 0 then G.c[code(k, P.y)] = 1 end
 end
@@ -968,32 +987,34 @@ local function find_facing(guess)
     if clear("d") == "empty" and turtle.down() then arrived("d") else return end
   end
   prepare_ways()
-  for _ = 0, 24 do
-    for turn = 1, 8 do
-      -- first only where we think we may go; if that fails, our guess may be
-      -- wrong: any free spot will do (below the surface, where the control
-      -- chunk is solid)
-      for _, dir in ipairs({ "f", "b" }) do
-        local e, _, n = target(dir)
-        if (column_ok(e, n) or (turn > 4 and P.y < 0)) and MOVE[dir]() then
-          local e2, y2, n2 = gps_here()
-          for f = 0, 3 do
-            local s = dir == "f" and 1 or -1
-            if P.e + s * STEP[f][1] == e2 and P.n + s * STEP[f][2] == n2 then P.f = f end
+  -- First only where we think we may go, higher and higher up our own column.
+  -- If that never works our guess is wrong: then any free spot will do (next
+  -- to the control chunk we're below the surface now, where that's solid).
+  for _, anywhere in ipairs({ false, true }) do
+    for _ = 0, 24 do
+      for _ = 1, 4 do
+        for _, dir in ipairs({ "f", "b" }) do
+          local e, _, n = target(dir)
+          if (anywhere or column_ok(e, n)) and MOVE[dir]() then
+            local e2, y2, n2 = gps_here()
+            for f = 0, 3 do
+              local s = dir == "f" and 1 or -1
+              if P.e + s * STEP[f][1] == e2 and P.n + s * STEP[f][2] == n2 then P.f = f end
+            end
+            if not column_ok(e2, n2) and MOVE[dir == "f" and "b" or "f"]() then return end -- (back where we were)
+            P.e, P.y, P.n = e2, y2, n2
+            return
           end
-          if not column_ok(e2, n2) and MOVE[dir == "f" and "b" or "f"]() then return end -- (back where we were)
-          P.e, P.y, P.n = e2, y2, n2
-          return
         end
+        turtle.turnRight()
+        P.f = (P.f + 1) % 4
       end
-      turtle.turnRight()
-      P.f = (P.f + 1) % 4
+      if P.y >= -1 or not turtle.up() then break end
+      P.y = P.y + 1
     end
-    -- walls all round: try higher up
-    if P.y >= -1 or not turtle.up() then break end
-    P.y = P.y + 1
   end
   P.f = guess or 0
+  P.unsure = true -- (the first step forward or back will show it: see arrived)
 end
 
 -- Home and service ------------------------------------------------------------------------
@@ -1014,6 +1035,7 @@ end
 -- On our start spot: the service turtle comes, empties and refuels us.
 local function get_service()
   local wait = 120
+  ask_no = math.max(ask_no + 1, math.floor(os.epoch("utc") / 1000))
   say(nil, "waiting for service")
   while true do
     burn_fuel()
@@ -1022,7 +1044,7 @@ local function get_service()
     if take == 0 and fuel_level() >= fuel_home() + 500 then return end
     serviced, service_back = nil, false
     wait_slot()
-    local msg = { cmd = "service_request", id = LANE, take = take, can = lists.trash_can,
+    local msg = { cmd = "service_request", id = LANE, take = take, can = lists.trash_can, ask = ask_no,
       fuel = fuel_level() < FUEL_TARGET and FUEL_TARGET - fuel_level() or 0 }
     if service_id then rednet.send(service_id, msg, SERVICE_PROTOCOL)
     else rednet.broadcast(msg, SERVICE_PROTOCOL) end
@@ -1033,6 +1055,7 @@ local function get_service()
     end
     interrupt = false -- (S has it)
     if serviced then
+      ask_no = ask_no + 1 -- (if that wasn't enough we ask for a new round)
       gift = serviced.fuel
       if serviced.problem then
         say(nil, serviced.problem)
@@ -1205,6 +1228,17 @@ local function mined_before()
   return true
 end
 
+function walls_of(j)
+  local cells, list = lane_cells(j), {}
+  for c, name in pairs(j.walls) do
+    if name ~= 1 then
+      local k = c % 32
+      list[#list + 1] = { x = cells[k][1] + origin.x, y = (k - c) / 32 + origin.y, z = origin.z - cells[k][2], name = name }
+    end
+  end
+  return list
+end
+
 local function chunk_done()
   local j = job()
   S.left = {}
@@ -1217,16 +1251,6 @@ local function chunk_done()
   end
   S.phase = "wait"
   save()
-  -- the blocks we left standing, once more (a message may have been lost)
-  local p = want_pending()
-  p.skipped = {}
-  for c, name in pairs(j.walls) do
-    if name ~= 1 then
-      local k = c % 32
-      local at = G.cells[k]
-      p.skipped[#p.skipped + 1] = { x = at[1] + origin.x, y = (k - c) / 32 + origin.y, z = origin.z - at[2], name = name }
-    end
-  end
   say(nil, "chunk done, waiting")
 end
 
@@ -1330,6 +1354,7 @@ local function activity()
     mine()
     if S.stop then S.phase = S.phase == "mining" and "to_chunk" or S.phase; return finish_run() end
   else -- wait: the main computer sends the next chunk
+    if not lane_at(P.e, P.n) then to_first_column(-3 * (S.pass - 1)) end -- (out of the others' way)
     check_orders(true)
     nap()
   end

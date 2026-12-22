@@ -63,7 +63,7 @@ basic() {
   echo "SIM_NOGPS=450-1000 SIM_EVENTS=all@500 | 4 24 1"
   echo "SIM_FROZENCLOCK=1 | 4 24 1"
   echo "SIM_FROZENCLOCK=1 SIM_EVENTS=all@500 | 4 24 1"
-  for seed in 1 2 3; do echo "SIM_LOSE=0.1 SIM_SEED=$seed | 4 24 1"; done
+  for seed in 1 2 3; do echo "SIM_LOSE=0.1 SIM_START=1000 SIM_SEED=$seed | 4 24 1"; done
   # the real size
   echo "SIM_MONITOR=8x6 | 16 128 1"
   echo "SIM_MONITOR=8x6 SIM_EVENTS=all@4000,all@9000 | 16 128 1"

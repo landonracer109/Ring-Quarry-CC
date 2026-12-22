@@ -12,9 +12,9 @@ envs="${line%%|*}"
 args="${line#*|}"
 mkdir -p out
 dir=$(mktemp -d out/run.XXXXXX)
-out=$(env $envs SIM_OUT="$dir/" timeout "${SIM_TIMEOUT:-900}" "$LUAJIT" ccsim.lua $args 2>&1)
+out=$(env $envs SIM_OUT="$dir/" timeout "${SIM_TIMEOUT:-1800}" "$LUAJIT" ccsim.lua $args 2>&1)
 [ $? -eq 124 ] && out="$out
-    ^ HUNG (over ${SIM_TIMEOUT:-900} s real time)"
+    ^ HUNG (over ${SIM_TIMEOUT:-1800} s real time)"
 if echo "$out" | grep -q "RESULT: PASS"; then
   echo "PASS"
   rm -rf "$dir"

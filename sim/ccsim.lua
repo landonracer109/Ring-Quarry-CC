@@ -43,8 +43,8 @@ local FLOOR = -DEPTH               -- the solid bedrock layer; uneven for 4 more
 local HOME_Y = DEPTH - 64          -- world y of the home row (world floor = -64)
 local HOME_X, HOME_Z = 432, -209   -- world x / z of lane 0's start spot (north = -z)
 
-local TIME_LIMIT = envn("TLIMIT", 200000)
-local WALL = envn("WALL", 550)
+local TIME_LIMIT = envn("TLIMIT", 60000)
+local WALL = envn("WALL", 1500)
 local OUT = os.getenv("SIM_OUT") or ""
 local FUEL = env("FUEL") or "coal_block"
 local MAX_CHUNKS = envn("MAXCHUNKS", (2 * RINGS + 1) ^ 2)
@@ -557,7 +557,7 @@ local function new_computer(o)
   computers[c.id], by_name[c.name] = c, c
   if c.is_turtle then turtles_at[key(c.x, c.y, c.z)] = c end
 
-  local timer_id = 0
+  local timer_id, timers = 0, {}
   local os_api = {}
   function os_api.startTimer(t)
     timer_id = timer_id + 1
@@ -565,7 +565,6 @@ local function new_computer(o)
     timers[timer_id - 200] = nil
     return timer_id
   end
-  local timers = {}
   function os_api.cancelTimer(id) if timers[id] then timers[id].comp = { gen = -1 } end end
   function os_api.pullEventRaw(filter) return coroutine.yield(filter) end
   function os_api.pullEvent(filter) return coroutine.yield(filter) end

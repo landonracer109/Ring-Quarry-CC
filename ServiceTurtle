@@ -91,6 +91,7 @@ local pending
 local state, lane_now = "starting", nil
 local queue = {}   -- { { lane=, from=, take=, fuel=, can= } }
 local history = {}
+local answered = {} -- [lane] = our answer to its last request, to send again if it got lost
 local fuel_value = { ["minecraft:coal"] = 80, ["minecraft:charcoal"] = 80, ["minecraft:coal_block"] = 800 }
 
 local function say(text, new_state)
@@ -136,7 +137,7 @@ local function listener()
     local _, sender, msg, proto = os.pullEvent("rednet_message")
     if type(msg) == "table" then
       if proto == SERVICE_PROTOCOL and msg.cmd == "service_request" then
-        local q = { lane = msg.id, from = sender, take = msg.take or 0, fuel = msg.fuel or 0, can = msg.can }
+        local q = { lane = msg.id, from = sender, take = msg.take or 0, fuel = msg.fuel or 0, can = msg.can, ask = msg.ask }
         local known
         for i, old in ipairs(queue) do if old.lane == q.lane then queue[i], known = q, true end end
         if not known then queue[#queue + 1] = q end
@@ -333,6 +334,12 @@ local function give_back(can)
 end
 
 local function serve(q)
+  local old = answered[q.lane]
+  if old and old.ask == q.ask then -- (it asked twice, or missed our answer)
+    wait_gap()
+    rednet.send(q.from, old, SERVICE_PROTOCOL)
+    return
+  end
   lane_now = q.lane
   say(nil, "serving lane " .. q.lane)
   go_to(HOME.x + 1 + q.lane)
@@ -347,7 +354,7 @@ local function serve(q)
     if not turtle.suck() then break end
     if q.can and give_back(q.can) then break end
   end
-  local reply = { cmd = "serviced", id = q.lane }
+  local reply = { cmd = "serviced", id = q.lane, ask = q.ask }
   if q.fuel > 0 then
     local d = turtle.getItemDetail(FUEL_SLOT)
     if d then
@@ -365,6 +372,7 @@ local function serve(q)
     end
     if not reply.fuel then reply.problem = "waiting for fuel" end
   end
+  answered[q.lane] = reply
   wait_gap()
   rednet.send(q.from, reply, SERVICE_PROTOCOL)
 end

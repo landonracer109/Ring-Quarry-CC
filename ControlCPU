@@ -431,34 +431,36 @@ local function forget_screen(t) row_cache[t] = nil; color_cache[t] = nil end
 local function row(t, y, left, right, fill)
   local w = t.getSize()
   fill = fill or colors.black
-  local sig = { w, fill }
-  for _, p in ipairs(left) do sig[#sig + 1] = p[1] .. "\1" .. tostring(p[2]) .. "\1" .. tostring(p[3]) end
-  sig[#sig + 1] = "\2"
-  for _, p in ipairs(right or {}) do sig[#sig + 1] = p[1] .. "\1" .. tostring(p[2]) .. "\1" .. tostring(p[3]) end
+  -- the pieces as they'll be seen: cut off at the edge, then compared
+  local right_len = 0
+  for _, p in ipairs(right or {}) do right_len = right_len + #p[1] end
+  local limit, x, seen, sig = w - right_len, 1, {}, { w }
+  local function piece(text, fg, bg)
+    if #text == 0 then return end
+    fg, bg = fg or colors.white, bg or fill
+    local before = seen[#seen]
+    local blank = not text:find("%S")
+    -- (joined with the piece before it if you couldn't tell them apart)
+    if before and before[3] == bg and (before[2] == fg or blank or before.blank) then
+      if before.blank then before[2] = fg end
+      before[1], before.blank = before[1] .. text, before.blank and blank
+    else seen[#seen + 1] = { text, blank and colors.white or fg, bg, blank = blank } end
+  end
+  for _, p in ipairs(left) do
+    local text = p[1]:sub(1, math.max(0, limit - x + 1))
+    piece(text, p[2], p[3])
+    x = x + #text
+  end
+  piece(string.rep(" ", limit - x + 1))
+  for _, p in ipairs(right or {}) do piece(p[1], p[2], p[3]) end
+  for _, p in ipairs(seen) do sig[#sig + 1] = p[1] .. "\1" .. (p.blank and "" or p[2]) .. "\1" .. p[3] end
   sig = table.concat(sig, "\3")
   row_cache[t] = row_cache[t] or {}
   if row_cache[t][y] == sig then return end
   row_cache[t][y] = sig
-  local right_len = 0
-  for _, p in ipairs(right or {}) do right_len = right_len + #p[1] end
-  local limit = w - right_len
   t.setCursorPos(1, y)
-  local x = 1
-  for _, p in ipairs(left) do
-    local text = p[1]
-    if x + #text - 1 > limit then text = text:sub(1, math.max(0, limit - x + 1)) end
-    if #text > 0 then
-      set_colors(t, p[2] or colors.white, p[3] or fill)
-      t.write(text)
-      x = x + #text
-    end
-  end
-  if x <= limit then
-    set_colors(t, colors.white, fill)
-    t.write(string.rep(" ", limit - x + 1))
-  end
-  for _, p in ipairs(right or {}) do
-    set_colors(t, p[2] or colors.white, p[3] or fill)
+  for _, p in ipairs(seen) do
+    set_colors(t, p[2], p[3])
     t.write(p[1])
   end
 end
@@ -1013,7 +1015,11 @@ end
 function do_start()
   if started then return end
   local function refuse(why) add_log("control", "NOT STARTED: " .. why) end
-  if not next(miners) then return refuse("no miners registered yet.") end
+  local absent = {}
+  for lane = 0, CHUNK - 1 do if not miners[lane] then absent[#absent + 1] = lane end end
+  if #absent > 0 then -- (without one of them a strip of every chunk would stay)
+    return refuse("no word yet from lane " .. table.concat(absent, ", ") .. ".")
+  end
   local need = needed_chunks(chunks)
   if need > max_chunks then
     return refuse(string.format("rings 1-%d need %d chunks (%dx%d), but the limit is %d. Change it with SET.",
@@ -1035,6 +1041,9 @@ function do_start()
   end
   if first.x % CHUNK_SIZE ~= 0 or first.z % CHUNK_SIZE ~= CHUNK_SIZE - 1 then
     return refuse(string.format("lane 0 (%d %d %d) isn't in the south-west corner of a chunk.", first.x, first.y, first.z))
+  end
+  if first.y + 64 < #sorted_lanes() + 8 then
+    return refuse("the home row is too close to the bottom of the world: put it " .. #sorted_lanes() + 8 .. " or more blocks above y=-64.")
   end
   build_plan()
   local j = next_unfinished(0)
@@ -1263,6 +1272,10 @@ local function maintain()
     if o and os.clock() - o.at >= o.wait then
       o.at, o.wait = os.clock(), math.min(o.wait * 2, 600)
       queue_send(m.id, o.msg, PROTOCOL)
+    elseif not o and not m.home and os.clock() - math.max(m.seen or program_start, m.asked or 0) >= 900 then
+      -- (it should say something every 10 minutes: maybe its "finished" got lost)
+      m.asked = os.clock()
+      queue_send(m.id, { cmd = "who" }, PROTOCOL)
     end
   end
 end

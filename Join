@@ -31,6 +31,7 @@ if fs.getName(me) ~= "boot" then
   local f = fs.open("startup", "w")
   f.write(role == "miner" and 'shell.run("boot", "miner", "' .. lane .. '")\n' or 'shell.run("boot", "service")\n')
   f.close()
+  if os.setComputerLabel then os.setComputerLabel(role == "miner" and "lane" .. lane or "service") end -- (keeps its files when it's picked up)
   print("Joined as " .. (role == "miner" and "lane " .. lane or "service") .. ". It starts by itself on every boot now.")
 end
 
