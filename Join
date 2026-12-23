@@ -1,62 +1,44 @@
--- join (installer + boot loader) -- ComputerCraft 1.63
--- Run ONCE on each turtle, from the floppy:
---   disk/join miner <laneId>     for a mining turtle (lane 0..15)
---   disk/join service            for the service turtle
+-- join (installer + boot loader) -- CC: Tweaked, All the Mods 10
+-- Run ONCE on each turtle (from a floppy, or downloaded with wget):
+--   join miner <lane>     a mining turtle (lane 0..15)
+--   join service          the service turtle
 --
--- It wipes whatever run the turtle was part of (a fresh start), copies
--- itself onto the turtle as "boot" and makes it run on every boot. From then on the turtle gets its program from the main (control)
--- computer: at every boot it asks for the latest version, saves it if it
--- changed, and runs it. If the main computer doesn't answer, it runs the
--- copy it already has.
+-- It makes this a fresh turtle (forgets any run it was part of), copies
+-- itself as "boot" and runs that on every boot. From then on the turtle
+-- gets its program from the main computer over the radio: at every boot it
+-- asks whether its copy is the newest. No answer: it runs the copy it has.
+-- Turtles never download anything from the internet themselves.
 
 local DEPLOY_PROTOCOL = "chunkdeploy"
-local WAIT = 40 -- seconds to wait for the main computer at boot (it answers
-              -- one turtle a second, so after an update some wait a while)
+local MAIN_FILE = ".main_id"
+local CYCLE = 20
 
 local args = { ... }
 local role, lane = args[1], tonumber(args[2])
 local me = shell.getRunningProgram()
-
-if (role ~= "miner" and role ~= "service") or (role == "miner" and not lane) then
-  print("Usage: " .. me .. " miner <laneId>   (lane 0..15)")
+if (role ~= "miner" and role ~= "service") or (role == "miner" and not (lane and lane >= 0 and lane <= 15)) then
+  print("Usage: " .. me .. " miner <lane>   (lane 0..15)")
   print("       " .. me .. " service")
   return
 end
-local program = (role == "miner") and "m" or "s"
-local label = (role == "miner") and ("lane " .. lane) or "service"
+local program = role == "miner" and "m" or "s"
+local slot = role == "miner" and 2 + lane or 0 -- our own second in every 20
 
--- Installing (run as "join" from the floppy): copy ourselves as "boot" and
--- make it run on every boot.
 if fs.getName(me) ~= "boot" then
-  -- joining = a fresh start: forget any run this turtle was part of
-  for _, name in ipairs({ ".quarry_state_a", ".quarry_state_b", ".quarry_log_a",
-      ".quarry_log_b", ".service_state_a", ".service_state_b", ".service_log_a",
-      ".service_log_b", ".quarry_away" }) do
-    fs.delete(name)
-  end
-  if fs.exists("boot") then fs.delete("boot") end
+  for _, name in ipairs({ ".quarry_state_a", ".quarry_state_b", ".quarry_done", ".quarry_origin",
+      ".quarry_lists", ".service_home", MAIN_FILE, "boot", "startup" }) do fs.delete(name) end
   fs.copy(me, "boot")
   local f = fs.open("startup", "w")
-  if role == "miner" then
-    f.write('shell.run("boot", "miner", "' .. lane .. '")\n')
-  else
-    f.write('shell.run("boot", "service")\n')
-  end
+  f.write(role == "miner" and 'shell.run("boot", "miner", "' .. lane .. '")\n' or 'shell.run("boot", "service")\n')
   f.close()
-  print("Joined as " .. label .. ". It now updates and starts by itself on every boot.")
+  if os.setComputerLabel then os.setComputerLabel(role == "miner" and "lane" .. lane or "service") end -- (keeps its files when it's picked up)
+  print("Joined as " .. (role == "miner" and "lane " .. lane or "service") .. ". It starts by itself on every boot now.")
 end
 
--- Boot loader ---------------------------------------------------------------
-local opened = false
-for _, side in ipairs(rs.getSides()) do
-  if peripheral.getType(side) == "modem" then
-    rednet.open(side)
-    opened = true
-  end
+for _, side in ipairs(redstone.getSides()) do
+  if peripheral.hasType(side, "modem") and peripheral.call(side, "isWireless") then rednet.open(side) break end
 end
-if not opened then
-  error("No modem attached! Attach a wireless modem and reboot.")
-end
+if not rednet.isOpen() then error("No ender modem attached! Attach one and reboot.", 0) end
 
 local function read_file(path)
   if not fs.exists(path) then return nil end
@@ -66,59 +48,68 @@ local function read_file(path)
   return text
 end
 
--- Same checksum as the main computer uses, to tell if our copy is current.
 local function checksum(text)
   local h = 0
   for i = 1, #text do h = (h * 31 + text:byte(i)) % 2147483647 end
   return h
 end
 
+-- Until our own second comes round (by the in-game clock, so all turtles
+-- take turns even when they all boot at once)
+local clock0, world0 = os.clock(), (os.day() * 24 + os.time()) * 50
+local function wait_slot()
+  while true do
+    local t, window = (os.day() * 24 + os.time()) * 50, 0.03
+    if t == world0 and os.clock() - clock0 >= 1 then t, window = os.epoch("utc") / 1000, 0.5 end
+    local into = (t - slot) % CYCLE
+    if into > CYCLE - 0.02 then into = 0 end
+    if into <= window and os.clock() >= 1 then return end
+    local wait = CYCLE - into
+    sleep(window > 0.1 and wait > 2 and wait / 2 or wait)
+  end
+end
+
+local main_id = (textutils.unserialize(read_file(MAIN_FILE) or "") or {}).id
 local mine = read_file(program)
 local have = mine and checksum(mine) or nil
 
-print("Checking the main computer for updates...")
-local got_answer = false
-local waiting_said = false
-local last_ask = -math.huge
-sleep(1) -- (a message may have gone out just before this reboot: the server allows 1 a second)
-local deadline = os.clock() + WAIT
-while true do
-  if os.clock() - last_ask >= 10 then -- (the server allows few messages)
-    rednet.broadcast({ cmd = "want", role = role, lane = lane, have = have }, DEPLOY_PROTOCOL)
-    last_ask = os.clock()
-  end
-  local _, msg = rednet.receive(DEPLOY_PROTOCOL, 1)
-  if type(msg) == "table" and msg.role == role then
-    if msg.cmd == "program" and type(msg.code) == "string" and loadstring(msg.code) then
-      -- write a new file first, then swap, so a restart never leaves half a program
-      local f = fs.open(program .. ".new", "w")
-      f.write(msg.code)
-      f.close()
-      if fs.exists(program) then fs.delete(program) end
-      fs.move(program .. ".new", program)
-      print(mine and "Updated to the newest version." or "Program installed.")
-      got_answer = true
-      break
-    elseif msg.cmd == "current" then
-      print("Already up to date.")
-      got_answer = true
-      break
+local function ask()
+  for try = 1, math.huge do
+    wait_slot()
+    local msg = { cmd = "want", role = role, lane = lane, have = have }
+    if main_id and try <= 2 then rednet.send(main_id, msg, DEPLOY_PROTOCOL)
+    else rednet.broadcast(msg, DEPLOY_PROTOCOL) end
+    local till = os.clock() + (try <= 3 and 18 or math.min(60 * (try - 3), 600)) -- (the main computer answers one a second)
+    while os.clock() < till do
+      local sender, reply = rednet.receive(DEPLOY_PROTOCOL, till - os.clock())
+      if type(reply) == "table" and reply.role == role then
+        local good = reply.cmd == "current"
+        if reply.cmd == "program" and load(reply.code) then
+          -- (a new file first, then swap: a restart never leaves half a program)
+          local f = fs.open(program .. ".new", "w")
+          f.write(reply.code)
+          f.close()
+          fs.delete(program)
+          fs.move(program .. ".new", program)
+          print("Got the newest program.")
+          good = true
+        end
+        if good then
+          if sender ~= main_id then
+            local f = fs.open(MAIN_FILE, "w")
+            f.write(textutils.serialize({ id = sender }))
+            f.close()
+          end
+          return
+        end
+      end
     end
-  end
-  if os.clock() > deadline then
-    -- no answer in time: carry on with our copy, or keep asking if we
-    -- don't have one yet
-    if fs.exists(program) then break end
-    if not waiting_said then
-      print("No program yet - waiting for the main computer...")
-      waiting_said = true
-    end
+    if mine and try >= 3 then print("No answer from the main computer: using my copy.") return end
+    if not mine then print("No program yet: waiting for the main computer...") end
   end
 end
-if not got_answer then print("No answer from the main computer; using my current copy.") end
 
-if role == "miner" then
-  shell.run(program, tostring(lane))
-else
-  shell.run(program)
-end
+print("Asking the main computer for updates...")
+if not mine and fs.exists(program .. ".new") then fs.delete(program .. ".new") end
+ask()
+if role == "miner" then shell.run(program, tostring(lane)) else shell.run(program) end

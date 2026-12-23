@@ -1,0 +1,53 @@
+-- lists -- what the miners do with which block or item (All the Mods 10).
+-- Lives on the main computer as "lists" (edit it there:  edit lists ).
+-- The main computer sends it to every miner at START, so a change counts
+-- from the next run on. Updates never overwrite it.
+-- Names are what F3+H shows under an item's name.
+return {
+  -- The trash can a miner carries (mod: Trash Cans).
+  trash_can = "trashcans:item_trash_can",
+
+  -- Thrown in the trash can. Everything that is NOT in this list is kept.
+  junk = {
+    "minecraft:cobblestone", "minecraft:cobbled_deepslate", "minecraft:stone", "minecraft:deepslate",
+    "minecraft:dirt", "minecraft:coarse_dirt", "minecraft:rooted_dirt", "minecraft:grass_block",
+    "minecraft:gravel", "minecraft:flint", "minecraft:sand", "minecraft:red_sand",
+    "minecraft:sandstone", "minecraft:red_sandstone", "minecraft:mud", "minecraft:clay_ball",
+    "minecraft:granite", "minecraft:diorite", "minecraft:andesite", "minecraft:tuff",
+    "minecraft:calcite", "minecraft:smooth_basalt", "minecraft:basalt", "minecraft:blackstone",
+    "minecraft:dripstone_block", "minecraft:pointed_dripstone", "minecraft:moss_block",
+    "minecraft:netherrack",
+  },
+
+  -- What a miner may burn when it finds it, and how far one gets it (blocks).
+  fuel = {
+    ["minecraft:coal"] = 80, ["minecraft:charcoal"] = 80, ["minecraft:coal_block"] = 800,
+  },
+
+  -- The bottom of the world: the miners dig around it.
+  bedrock = { "minecraft:bedrock" },
+
+  -- Never dug: left standing, counted and reported. A block is on this list
+  -- if its name is in `never`, or has a piece from `never_match` in it, or
+  -- has a tag from `never_tags`.
+  never = {
+    "minecraft:furnace", "minecraft:blast_furnace", "minecraft:smoker", "minecraft:hopper",
+    "minecraft:dropper", "minecraft:dispenser", "minecraft:brewing_stand", "minecraft:beacon",
+    "minecraft:enchanting_table", "minecraft:end_portal_frame", "minecraft:end_portal",
+    "minecraft:nether_portal", "minecraft:reinforced_deepslate", "minecraft:lodestone",
+  },
+  never_match = {
+    "computercraft:", "advancedperipherals:", "ftbchunks:",
+    "chest", "barrel", "spawner", "shulker_box", "strongbox", "crate", "drawer", "vault",
+    "_tank", "trash_can", "controller", "interface", "energy_c", "generator", "machine",
+    "waystone", "gravestone", "tombstone",
+  },
+  never_tags = {
+    "c:chests", "c:barrels", "c:shulker_boxes", "c:player_workstations/furnaces",
+    "c:storage", "c:relocation_not_supported", "minecraft:shulker_boxes",
+  },
+
+  -- A diamond pickaxe breaks blocks with these tags but gets NOTHING for
+  -- them, so they're left standing too.
+  too_hard_tags = { "minecraft:incorrect_for_diamond_tool" },
+}

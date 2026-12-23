@@ -1,80 +1,37 @@
--- quarry_control (control computer) -- ComputerCraft 1.63
--- Runs on a Computer (NOT a turtle) with a wireless modem attached.
--- Registers the mining turtles, starts them, and moves the whole fleet to
--- the next chunk once every turtle has finished the current one.
+-- c -- main computer of the ring quarry (CC: Tweaked, All the Mods 10)
+-- An (advanced) computer with an ender modem and an Advanced Monitor
+-- (6 wide x 5 tall or bigger, touching it or through wired modems).
+-- It registers the miners, sends them from chunk to chunk, hands out their
+-- programs and shows the dashboard.
 --
--- DASHBOARD: attach an Advanced Monitor (touching the computer, or through
--- a wired modem) to see every lane, the service turtle and a live log.
--- Suggested size: 6 wide x 5 tall; bigger is fine, the text size adapts.
--- The log is also saved to the file "quarry.log" on this computer.
+--   c                     run it
+--   c install [commit]    download everything else and run at every boot
+--   c update              download the newest version (same as UPD)
+--   c new                 throw away an interrupted run
 --
--- Start order: service turtle, then all miners, then this.
--- Controls (keyboard or monitor touch):
---   ENTER / touch START  = start mining once all turtles are registered
---   S     / touch STOP   = stop (touch STOP twice to confirm); turtles
---                          finish their current pass and go home
---   Q                    = quit once every lane has been told to stop
---
--- "c install" makes this computer run the controller on every boot. The
--- number of chunks is remembered: just press ENTER to reuse it. Chunks are
--- 16 blocks long, and the miners always dig down to bedrock and report how
--- deep that is. At the end of every run lane 0 picks the loaders back up,
--- once this computer has seen everyone else get home.
---
--- Each run carries on where the last one left off: chunks mined in earlier
--- runs (remembered in "quarry.progress") are driven through, not mined.
--- Press C to change that number (0 = start over from chunk 1).
---
--- SURVIVES SERVER RESTARTS: the run (settings, lanes, current chunk, who is
--- done) is saved to disk, and after a restart the controller carries on
--- where it left off without asking anything. "c new" throws away a saved
--- run and starts over.
---
--- PROGRAM SERVER: turtles set up with "disk/join" get their programs from
--- this computer at every boot. U (or "c update") downloads the newest
--- versions from GitHub with the "get" program; they're installed as soon
--- as no run is in progress, and every turtle is rebooted onto them.
--- C = change the settings (between runs).
+-- Keys: ENTER = START, S = STOP, C = settings, U = update, L = upload logs,
+-- Q = quit. The monitor has buttons for all of it.
+-- Settings: the SET button, or in the shell:
+--   set quarry.rings 2            mine rings 1 to 2
+--   set quarry.max_chunks 25      never use more chunks than this
+--   set quarry.attack true        hit mobs that block a miner (normally off)
+-- What counts as junk, what is never dug: edit lists
 
-local PROTOCOL = "chunkquarry"        -- control computer <-> miners
-local STATUS_PROTOCOL = "chunkstatus" -- status updates for the dashboard
-local LOG_FILE = "quarry.log"
-local MAX_LOG = 200                   -- log lines kept in memory
+local VERSION = "A1"
+local PROTOCOL, STATUS_PROTOCOL, DEPLOY_PROTOCOL = "chunkquarry", "chunkstatus", "chunkdeploy"
+local LOG_FILE, OLD_LOG = "quarry.log", "quarry.old"
+local LOG_BYTES = 200000
+local SKIP_FILE = "quarry.skipped" -- blocks left standing: "x y z name"
+local MAX_LOG = 200                -- log lines kept in memory
+local MAINTAIN = 15                -- seconds between checks during a run
 
-local opened = false
-for _, side in ipairs(rs.getSides()) do
-  if peripheral.getType(side) == "modem" then
-    rednet.open(side)
-    opened = true
-  end
-end
-if not opened then
-  error("No modem attached! Attach a wireless modem and rerun.")
-end
-
-local PROGRAM = shell and shell.getRunningProgram() or "quarry_control"
-local OPTION = ({ ... })[1]
-if OPTION == "install" then
-  local f = fs.open("startup", "w")
-  f.write('shell.run("' .. PROGRAM .. '")\n')
-  f.close()
-  print("Done: this computer now runs '" .. PROGRAM .. "' every time it boots.")
-  print("Reboot (hold Ctrl+R) to start it. To undo: delete startup")
-  return
-end
-
--- Programs for the turtles ---------------------------------------------------
--- live/ holds the programs the turtles run. An update is downloaded into
--- staged/ and only moved into live/ between runs, so a turtle that restarts
--- in the middle of a run always gets the version the run started with.
-local DEPLOY_PROTOCOL = "chunkdeploy"
--- Shown on the dashboard, so you can tell whether everything got updated.
--- c, m and s carry the same number; it goes up with every change.
-local VERSION = "R5"
-
-local REPO = "https://raw.githubusercontent.com/landonracer109/Ring-Quarry-CC/"
-local FILES = { { "ControlCPU", "c" }, { "ServiceTurtle", "s" }, { "TurtleTest1", "m" } }
+local REPO = "landonracer109/Ring-Quarry-CC"
+local BRANCH = "atm10"
+local FILES = { { "ControlCPU", "c" }, { "ServiceTurtle", "s" }, { "TurtleTest1", "m" }, { "Lists", "lists" }, { "Join", "join" } }
 local ROLE_PROGRAM = { miner = "m", service = "s" }
+
+local PROGRAM = shell.getRunningProgram()
+local OPTION, REF = ...
 
 local function read_file(p)
   if not fs.exists(p) then return nil end
@@ -83,195 +40,154 @@ local function read_file(p)
   h.close()
   return text
 end
+local function write_file(p, text)
+  local h = fs.open(p, "w")
+  h.write(text)
+  h.close()
+end
 
--- The same checksum the turtles use to tell whether their copy is current.
+-- Downloads --------------------------------------------------------------------
+-- First asks GitHub for the newest commit of our branch, then fetches every
+-- file of exactly that commit, so they always belong together.
+local function fetch(url, headers)
+  if not http then return nil end
+  local r = http.get(url, headers)
+  if not r then return nil end
+  local text = r.readAll()
+  r.close()
+  return text
+end
+
+local function download(ref)
+  if not ref then
+    ref = fetch("https://api.github.com/repos/" .. REPO .. "/commits/" .. BRANCH,
+      { Accept = "application/vnd.github.sha" })
+    ref = ref and ref:match("^%x+$")
+    if not ref or #ref ~= 40 then return false, "Can't reach GitHub, so nothing was changed." end
+  end
+  local got = {}
+  for _, f in ipairs(FILES) do
+    local text = fetch("https://raw.githubusercontent.com/" .. REPO .. "/" .. ref .. "/" .. f[1])
+    if not text or #text < 200 or not load(text) then
+      return false, "Can't download " .. f[1] .. ", so nothing was changed."
+    end
+    got[f[2]] = text
+  end
+  for name, text in pairs(got) do write_file("staged/" .. name, text) end
+  return true, ref:sub(1, 7)
+end
+
+local function update_staged() return fs.exists("staged/c") and fs.exists("staged/m") end
+
+local function install_staged()
+  for _, f in ipairs(FILES) do
+    local name = f[2]
+    local from = "staged/" .. name
+    local to = (name == "m" or name == "s") and "live/" .. name or name
+    if name == "c" then to = PROGRAM end
+    if fs.exists(from) then
+      if name == "lists" and fs.exists("lists") then fs.delete(from) -- (yours stays)
+      else
+        fs.delete(to)
+        fs.move(from, to)
+      end
+    end
+  end
+end
+
+if OPTION == "install" then
+  print("Downloading...")
+  local ok, why = download(REF)
+  if not ok then print(why) return end
+  install_staged()
+  write_file("startup", 'shell.run("' .. PROGRAM .. '")\n')
+  print("Installed (" .. why .. "). It runs on every boot now. Reboot to start: reboot")
+  return
+elseif OPTION == "update" then
+  local ok, why = download()
+  print(ok and "Downloaded " .. why .. ". It installs as soon as no run is in progress." or why)
+  if not ok then return end
+end
+
+local modem_open = false
+for _, side in ipairs(redstone.getSides()) do
+  if peripheral.hasType(side, "modem") and peripheral.call(side, "isWireless") then
+    rednet.open(side)
+    modem_open = true
+    break
+  end
+end
+if not modem_open then error("No ender modem attached!", 0) end
+
 local function checksum(text)
   local h = 0
   for i = 1, #text do h = (h * 31 + text:byte(i)) % 2147483647 end
   return h
 end
 
--- first time: take the turtle programs from the floppy, if it's in the drive
+local live = {}
 for _, name in ipairs({ "m", "s" }) do
-  if not fs.exists("live/" .. name) and fs.exists("disk/" .. name) then
-    if not fs.exists("live") then fs.makeDir("live") end
-    fs.copy("disk/" .. name, "live/" .. name)
-  end
-end
-
-local live_cache = {}
-local function live_program(name)
   local text = read_file("live/" .. name)
-  if not text then return nil end
-  local c = live_cache[name]
-  if not c or c.text ~= text then
-    c = { text = text, sum = checksum(text) }
-    live_cache[name] = c
-  end
-  return c
+  if text then live[name] = { text = text, sum = checksum(text), ver = text:match('local VERSION = "([^"]+)"') } end
 end
+local function served_version(role) return (live[ROLE_PROGRAM[role]] or {}).ver or VERSION end
 
--- The VERSION line of a program we'd hand out (nil: not downloaded yet).
-local function served_version(role)
-  local p = live_program(ROLE_PROGRAM[role])
-  return p and p.text:match('local VERSION = "([^"]+)"') or VERSION
-end
-
--- Network -------------------------------------------------------------------
--- The server allows no more than ONE rednet message per second from each
--- computer. Everything we send goes into this queue, and sender_loop sends
--- one per SEND_GAP seconds. A newer message of the same kind to the same
--- computer replaces one still waiting (only the latest matters).
-local SEND_GAP = 1
+-- Radio ----------------------------------------------------------------------------
+-- Everything we send waits in this queue: one message a second.
 local out_queue = {}
-local last_net_send = os.clock() -- (a message may have gone out just before a reboot)
+local next_send = os.clock() + 1 -- (one may have gone out just before a reboot)
 
--- Waits until we may send again (shared by everything that sends).
-local function net_gap_wait()
-  while os.clock() - last_net_send < SEND_GAP do
-    sleep(math.max(0, last_net_send + SEND_GAP - os.clock()))
-  end
-  last_net_send = os.clock()
-end
-
--- id = nil: broadcast
 local function queue_send(id, msg, proto)
   for _, q in ipairs(out_queue) do
-    if q.id == id and q.proto == proto and q.msg.cmd == msg.cmd and q.msg.role == msg.role then
-      q.msg = msg
-      return
-    end
+    if q.id == id and q.proto == proto and q.msg.cmd == msg.cmd then q.msg = msg return end
   end
-  table.insert(out_queue, { id = id, msg = msg, proto = proto })
+  out_queue[#out_queue + 1] = { id = id, msg = msg, proto = proto }
   os.queueEvent("outbox")
+end
+
+local function send_next()
+  while os.clock() < next_send do sleep(next_send - os.clock()) end
+  next_send = os.clock() + 1
+  local q = table.remove(out_queue, 1)
+  if not q then return end
+  if q.id then rednet.send(q.id, q.msg, q.proto) else rednet.broadcast(q.msg, q.proto) end
 end
 
 local function sender_loop()
   while true do
-    local q = table.remove(out_queue, 1)
-    if q then
-      net_gap_wait()
-      if q.id then
-        rednet.send(q.id, q.msg, q.proto)
-      else
-        rednet.broadcast(q.msg, q.proto)
-      end
-    else
-      os.pullEvent("outbox") -- (sleeps until queue_send has something)
-    end
+    if out_queue[1] then send_next() else os.pullEvent("outbox") end
   end
 end
 
-local deploy_log = function() end -- becomes the dashboard log once it exists
-local missing_logged = {}
+-- Settings ----------------------------------------------------------------------------
+settings.define("quarry.rings", { description = "Ring Quarry: mine rings 1 to this one", default = 1, type = "number" })
+settings.define("quarry.max_chunks", { description = "Ring Quarry: never use more chunks than this", default = 25, type = "number" })
+settings.define("quarry.attack", { description = "Ring Quarry: hit mobs that block a miner", default = false, type = "boolean" })
+local function get_setting(name, default)
+  local v = settings.get("quarry." .. name)
+  if type(v) ~= type(default) then return default end
+  return type(v) == "number" and math.max(1, math.floor(v)) or v
+end
+local chunks = get_setting("rings", 1) -- (rings to mine)
+local max_chunks = get_setting("max_chunks", 25)
+local attack = get_setting("attack", false)
+local function needed_chunks(rings) return (2 * rings + 1) ^ 2 end
 
--- Answers turtles asking for their program (runs all the time).
-local function deploy_server()
-  while true do
-    local sender, msg = rednet.receive(DEPLOY_PROTOCOL)
-    if type(msg) == "table" and msg.cmd == "want" and ROLE_PROGRAM[msg.role] then
-      local name = ROLE_PROGRAM[msg.role]
-      local p = live_program(name)
-      local who = msg.role == "miner" and ("lane " .. tostring(msg.lane)) or "the service turtle"
-      if not p then
-        if not missing_logged[name] then
-          missing_logged[name] = true
-          deploy_log("No '" .. name .. "' program to give " .. who .. " yet: press U to download it.")
-        end
-      elseif p.sum == msg.have then
-        queue_send(sender, { cmd = "current", role = msg.role }, DEPLOY_PROTOCOL)
-      else
-        queue_send(sender, { cmd = "program", role = msg.role, code = p.text }, DEPLOY_PROTOCOL)
-        deploy_log("Sent the newest program to " .. who .. ".")
-      end
-    end
+local function read_lists()
+  local text = read_file("lists")
+  if not text then return nil, "there's no file 'lists' (press UPD)" end
+  local fn, err = load(text, "=lists", "t", {})
+  if not fn then return nil, "'lists' has a mistake: " .. tostring(err) end
+  local ok, l = pcall(fn)
+  if not ok or type(l) ~= "table" then return nil, "'lists' has a mistake: " .. tostring(l) end
+  for _, name in ipairs({ "junk", "fuel", "bedrock", "never", "never_match", "never_tags", "too_hard_tags" }) do
+    if type(l[name]) ~= "table" then return nil, "'lists' has no list '" .. name .. "'" end
   end
+  if type(l.trash_can) ~= "string" then return nil, "'lists' has no trash_can" end
+  return l
 end
 
-local function update_staged()
-  for _, f in ipairs(FILES) do
-    if fs.exists("staged/" .. f[2]) then return true end
-  end
-  return false
-end
-
--- Downloads all three programs from GitHub into staged/ with the "get"
--- program. Every download must be a complete Lua program, or nothing is
--- kept. `ref` is a commit (e.g. "bd6a041"); nil means the newest.
-local function download_update(ref)
-  local get = shell.resolveProgram("get") or (fs.exists("disk/get") and "disk/get") or nil
-  if not get then
-    return false, "No 'get' program on this computer. Copy it from the floppy: copy disk/get get"
-  end
-  local stamp = os.day() .. "-" .. math.floor(os.time() * 1000)
-  local fetched = {}
-  for _, f in ipairs(FILES) do
-    local url = REPO .. (ref or "refs/heads/main") .. "/" .. f[1]
-    if not ref then url = url .. "?nocache=" .. stamp end -- skip GitHub's cache
-    local tmp = f[2] .. ".download"
-    if fs.exists(tmp) then fs.delete(tmp) end
-    pcall(shell.run, get, url, tmp)
-    local text = read_file(tmp)
-    if fs.exists(tmp) then fs.delete(tmp) end
-    if not text or #text < 200 or not loadstring(text) then
-      return false, "Downloading " .. f[1] .. " failed, so nothing was changed."
-    end
-    fetched[f[2]] = text
-  end
-  if not fs.exists("staged") then fs.makeDir("staged") end
-  for name, text in pairs(fetched) do
-    local h = fs.open("staged/" .. name, "w")
-    h.write(text)
-    h.close()
-  end
-  return true
-end
-
--- Installs a downloaded update. Only called when no run is in progress:
--- moves staged/ into live/, replaces this program, tells the turtles to
--- reboot (they fetch the new version as they boot) and reboots this
--- computer. Turtles that miss the message are caught when they check in.
-local function apply_update()
-  if not fs.exists("live") then fs.makeDir("live") end
-  for _, f in ipairs(FILES) do
-    local name = f[2]
-    local target = (name == "c") and PROGRAM or ("live/" .. name)
-    if fs.exists("staged/" .. name) then
-      if fs.exists(target) then fs.delete(target) end
-      fs.move("staged/" .. name, target)
-    end
-  end
-  for _ = 1, 3 do
-    net_gap_wait()
-    rednet.broadcast({ cmd = "update_reboot" }, DEPLOY_PROTOCOL)
-  end
-  sleep(1)
-  os.reboot()
-end
-
-if OPTION == "update" then
-  print("Downloading the newest programs from GitHub...")
-  local ok, err = download_update(({ ... })[2])
-  if not ok then
-    print(err)
-    return
-  end
-  print("Downloaded. It installs as soon as no run is in progress.")
-end
-
--- The last settings are remembered and reused; you're only asked the
--- first time, after "c new", or after pressing C (or SET on the monitor).
-local SETTINGS_FILE = "quarry.cfg"
-local CHUNK_SIZE = 16 -- a Minecraft chunk
--- quarry.cfg: how many rings to mine (up to and including that ring)
-local saved_rings = 2
-if fs.exists(SETTINGS_FILE) then
-  local f = fs.open(SETTINGS_FILE, "r")
-  saved_rings = tonumber(f.readLine()) or saved_rings
-  f.close()
-end
-
--- Rings (the same code is in the miners' program) -----------------------------
+-- Rings (the miners know the same geometry) -----------------------------
 -- The quarry mines rings of chunks around the CONTROL chunk (this computer's
 -- tower, the service turtle), clockwise, starting with the spoke: the line
 -- of chunks straight north of it, where the miners' start spots are.
@@ -294,6 +210,8 @@ local function ring_of(a, b) return math.max(math.abs(a), math.abs(b)) end
 -- when every lane has checked or mined its lane in it.
 local MAP_FILE = "quarry.map"
 local mined = {}
+local CHUNK = 16
+local CHUNK_SIZE = CHUNK
 local function load_map()
   mined = {}
   if not fs.exists(MAP_FILE) then return end
@@ -311,12 +229,6 @@ local function save_map()
   f.close()
 end
 load_map()
-
-local function ask(question, default)
-  io.write(question .. " [" .. default .. "]: ")
-  return tonumber(read()) or default
-end
-
 -- A run in progress is saved to two files in turn, so a restart in the
 -- middle of writing one never loses both.
 local RUN_FILES = { ".quarry_run_a", ".quarry_run_b" }
@@ -325,65 +237,14 @@ local run_seq = 0
 local function load_run()
   local best
   for _, name in ipairs(RUN_FILES) do
-    if fs.exists(name) then
-      local f = fs.open(name, "r")
-      local text = f.readAll()
-      f.close()
-      local ok, t = pcall(textutils.unserialize, text)
-      if ok and type(t) == "table" and type(t.seq) == "number"
-          and (not best or t.seq > best.seq) then
-        best = t
-      end
-    end
+    local ok, t = pcall(textutils.unserialize, read_file(name) or "")
+    if ok and type(t) == "table" and type(t.seq) == "number" and (not best or t.seq > best.seq) then best = t end
   end
   return best
 end
 
-local function clear_run()
-  for _, name in ipairs(RUN_FILES) do fs.delete(name) end
-end
-
-if OPTION == "new" then clear_run() end
+if OPTION == "new" then for _, name in ipairs(RUN_FILES) do fs.delete(name) end end
 local resumed = load_run()
-
-local ASK_FILE = ".ask_settings" -- written by the C key
-local depth
-local chunks = saved_rings -- (rings to mine: "chunks" kept as the name)
-local ask_now = fs.exists(ASK_FILE) or OPTION == "new" or not fs.exists(SETTINGS_FILE)
-if resumed then
-  -- (the turtles registered before the reboot are kept either way)
-  depth, chunks = resumed.depth, resumed.chunks or chunks
-  run_seq = resumed.seq
-end
-if resumed and resumed.started then
-  -- a run is in progress: carry on without asking anything
-  if fs.exists(ASK_FILE) then fs.delete(ASK_FILE) end
-elseif ask_now then
-  if fs.exists(ASK_FILE) then fs.delete(ASK_FILE) end
-  -- the question is on the computer's own screen: say so on the monitor
-  for _, name in ipairs(peripheral.getNames()) do
-    if peripheral.getType(name) == "monitor" then
-      local m = peripheral.wrap(name)
-      m.setBackgroundColor(colors.black)
-      m.clear()
-      m.setTextScale(1)
-      m.setCursorPos(2, 2)
-      m.write("Answer the question on the")
-      m.setCursorPos(2, 3)
-      m.write("main computer's screen.")
-    end
-  end
-  parallel.waitForAny(function()
-    term.clear()
-    term.setCursorPos(1, 1)
-    print("=== Ring Quarry Control ===")
-    print("(press ENTER to keep the value in brackets)")
-    chunks = math.max(1, math.floor(ask("Mine up to ring", saved_rings)))
-  end, deploy_server, sender_loop) -- keep handing out programs while you type
-  local f = fs.open(SETTINGS_FILE, "w")
-  f.write(chunks .. "\n")
-  f.close()
-end
 
 -- The plan: every chunk of rings 1 .. chunks, in order. Its index (seq) is
 -- how the miners know which chunk is which.
@@ -397,69 +258,64 @@ local function build_plan()
     end
   end
 end
-build_plan()
-
-local function last_chunk_no() return #plan end
-
--- depth = layers down to bedrock, as reported by the miners (nil until
--- one has found it). Miners clear 3 layers per pass.
-local function passes() return depth and math.ceil(depth / 3) end
-local function depth_text() return depth and tostring(depth) or "?" end
 
 -- State ---------------------------------------------------------------------
-local miners = {}        -- [lane] = { id=, status=, chunk=, pass=, y=, fuel=, seen= }
+local miners = {}        -- [lane] = { id=, home=, pos=, status=, chunk=, pass=, y=, fuel=, seen=, order= }
 local done = {}          -- [lane] = last chunk that lane finished
-local stopped = {}       -- [lane] = true once we've told it to stop
+local redo = {}          -- chunks some lane does again after a crash
 local started = false
 local started_at
-local stop_requested = false
-local finished = false   -- no more chunks: answer everything with "stop"
-local last_chunk = false -- lane 0 is out of loaders: end after this chunk
-local all_home = false
-local current_chunk = 0 -- (the plan index the fleet is on; 0 = not yet)
-local loaders_out = {}   -- { a, b, d, ring } in the order they were placed
-local last_next          -- the last "next_chunk" message (re-sent to a lane that missed it)
-local arrived = {}       -- [lane] = true: left the finished ring (see ring changes)
+local stop_requested, recalled = false, false
+local finished = false   -- no more chunks: everybody goes home
+local current_chunk = 0  -- (the plan index the fleet is on)
+local depth              -- layers down to the bottom of the world
 local service = { state = "not heard from yet" }
 local log_lines = {}
 local program_start = os.clock()
-local confirm_stop_until = 0
-local confirm_recall_until = 0
-
--- Saves everything needed to carry on after a restart. Called after every
--- change to the run.
-local function save_run()
-  run_seq = run_seq + 1
-  local lanes = {}
-  for lane, m in pairs(miners) do lanes[lane] = { id = m.id, home = m.home } end
-  local f = fs.open(RUN_FILES[run_seq % 2 + 1], "w")
-  f.write(textutils.serialize({
-    seq = run_seq, depth = depth, chunks = chunks,
-    loaders_out = loaders_out, last_next = last_next,
-    started = started, elapsed = started_at and (os.clock() - started_at) or 0,
-    current_chunk = current_chunk, stop_requested = stop_requested,
-    finished = finished, last_chunk = last_chunk,
-    lanes = lanes, done = done, stopped = stopped,
-  }))
-  f.close()
-end
+local confirm_stop_until, confirm_recall_until, confirm_update_until = 0, 0, 0
+local skipped, skipped_n, skipped_last = {}, 0, nil
 
 if resumed then
-  started, current_chunk = resumed.started, resumed.current_chunk
-  stop_requested, finished = resumed.stop_requested, resumed.finished
-  last_chunk = resumed.last_chunk
-  loaders_out, last_next = resumed.loaders_out or {}, resumed.last_next
-  if started then started_at = os.clock() - (resumed.elapsed or 0) end
-  done, stopped = resumed.done or {}, resumed.stopped or {}
-  for lane, l in pairs(resumed.lanes or {}) do
-    miners[lane] = {
-      id = l.id, home = l.home,
-      status = l.home and "finished" or (started and "restarted, waiting" or "registered"),
-    }
+  run_seq, service.id, depth = resumed.seq, resumed.service, resumed.depth
+  started = resumed.started
+  if started then
+    chunks, current_chunk, done = resumed.chunks, resumed.current_chunk, resumed.done or {}
+    stop_requested, recalled, finished = resumed.stop_requested, resumed.recalled, resumed.finished
+    for _, j in ipairs(resumed.redo or {}) do redo[j] = true end
+    started_at = os.clock() - (resumed.elapsed or 0)
   end
-  -- new answers to the questions: save them with the kept lanes
-  if not started and ask_now then save_run() end
+  for lane, l in pairs(resumed.lanes or {}) do
+    miners[lane] = { id = l.id, home = l.home, pos = l.pos, status = started and "restarted" or "registered" }
+  end
 end
+build_plan()
+
+-- Saves everything needed to carry on after a restart. Called after every
+-- change to the run (once per batch: see the main loop).
+local run_changed = false
+local function save_run() run_changed = true end
+local function write_run()
+  run_changed = false
+  run_seq = run_seq + 1
+  local lanes, again = {}, {}
+  for lane, m in pairs(miners) do lanes[lane] = { id = m.id, home = m.home, pos = m.pos } end
+  for j in pairs(redo) do again[#again + 1] = j end
+  write_file(RUN_FILES[run_seq % 2 + 1], textutils.serialize({
+    seq = run_seq, chunks = chunks, depth = depth, started = started, service = service.id,
+    elapsed = started_at and (os.clock() - started_at) or 0, current_chunk = current_chunk,
+    stop_requested = stop_requested, recalled = recalled, finished = finished, lanes = lanes, done = done, redo = again,
+  }, { compact = true }))
+end
+
+do
+  local text = read_file(SKIP_FILE)
+  for line in (text or ""):gmatch("[^\n]+") do
+    local at = line:match("^%S+ %S+ %S+")
+    if at and not skipped[at] then skipped[at], skipped_n, skipped_last = true, skipped_n + 1, line end
+  end
+end
+
+local function passes() return depth and math.ceil(depth / 3) end
 
 local function sorted_lanes()
   local lanes = {}
@@ -477,36 +333,33 @@ end
 
 -- (coarse on purpose: a line that doesn't change isn't redrawn)
 local function ago(t)
-  if not t then return "-" end
+  if not t or not started then return "-" end
   local s = math.floor(os.clock() - t)
-  if s < 60 then return "<1m" end
+  if s < 120 then return "ok" end
   if s < 3600 then return math.floor(s / 60) .. "m" end
   return math.floor(s / 3600) .. "h"
 end
 
 -- Log -----------------------------------------------------------------------
 local WARN_WORDS = {
-  "WARNING", "Out of", "full", "empty", "Can't", "Couldn't", "blocked",
-  "never answered", "isn't fuel", "in my way", "Two turtles",
+  "NOT STARTED", "Out of", "out of fuel", "full", "empty", "Can't", "can't", "Couldn't", "blocked", "isn't loaded",
+  "answer", "in my way", "Two turtles", "Left standing", "crash", "no pickaxe", "not allowed", "line up", "missing", "not on my",
 }
 
-local function is_warning(text)
-  for _, word in ipairs(WARN_WORDS) do
-    if text:find(word, 1, true) then return true end
-  end
-  return false
-end
-
 local function add_log(source, text)
-  local entry = {
-    time = fmt_time(os.clock() - program_start),
-    source = source, text = text, warn = is_warning(text),
-  }
+  local entry = { time = fmt_time(os.clock() - program_start), source = source, text = text }
+  for _, word in ipairs(WARN_WORDS) do
+    if text:find(word, 1, true) then entry.warn = true end
+  end
   table.insert(log_lines, entry)
   if #log_lines > MAX_LOG then table.remove(log_lines, 1) end
+  if fs.exists(LOG_FILE) and fs.getSize(LOG_FILE) > LOG_BYTES then
+    fs.delete(OLD_LOG)
+    fs.move(LOG_FILE, OLD_LOG)
+  end
   local f = fs.open(LOG_FILE, "a")
   if f then
-    f.writeLine(entry.time .. " [" .. source .. "] " .. text)
+    f.writeLine(os.day() .. " " .. entry.time .. " [" .. source .. "] " .. text)
     f.close()
   end
 end
@@ -514,20 +367,16 @@ end
 -- Colors --------------------------------------------------------------------
 local function status_color(s)
   s = s or ""
-  if s:find("OUT OF") or s:find("FULL") or s:find("EMPTY") or s:find("BAD") or s:find("LOST")
-      or s:find("blocked") or s:find("stuck") or s:find("can't") then
+  if s:find("OUT OF") or s:find("FULL") or s:find("EMPTY") or s:find("LOST") or s:find("NO ")
+      or s:find("NOT") or s:find("blocked") or s:find("can't") or s:find("waiting for fuel") then
     return colors.red
   end
   if s:find("^mining") or s:find("work") then return colors.lime end
-  if s:find("resum") or s:find("restarted") or s:find("finding") then return colors.purple end
-  if s:find("service") or s:find("unloading") then return colors.yellow end
+  if s:find("restarted") then return colors.purple end
+  if s:find("serv") then return colors.yellow end
   if s:find("done") then return colors.cyan end
-  if s:find("^to chunk") or s:find("^going") then return colors.lightBlue end
-  if s:find("restocking") then return colors.orange end
-  if s:find("finished") or s:find("stopped") or s:find("idle")
-      or s:find("not heard") then
-    return colors.lightGray
-  end
+  if s:find("^to chunk") or s:find("^going") or s:find("recalled") or s:find("stopping") then return colors.lightBlue end
+  if s:find("finished") or s:find("idle") or s:find("not heard") then return colors.lightGray end
   return colors.white
 end
 
@@ -540,15 +389,14 @@ end
 -- "Ring 2  chunk 5/16" (or how far the plan goes before a start)
 local function where_text()
   local c = plan[current_chunk]
-  if c then return string.format("Ring %d  chunk %d/%d", c.ring, c.idx, c.count) end
+  if c and started then return string.format("Ring %d  chunk %d/%d", c.ring, c.idx, c.count) end
   return "Rings 1-" .. chunks
 end
 
 local function run_state()
-  if all_home then return "DONE", colors.lightGray end
   if finished then return "HEADING HOME", colors.orange end
+  if recalled then return "RECALLED", colors.orange end
   if stop_requested then return "STOPPING", colors.orange end
-  if last_chunk then return "LAST CHUNK", colors.orange end
   if started then return "RUNNING", colors.lime end
   return "READY", colors.yellow
 end
@@ -583,34 +431,36 @@ local function forget_screen(t) row_cache[t] = nil; color_cache[t] = nil end
 local function row(t, y, left, right, fill)
   local w = t.getSize()
   fill = fill or colors.black
-  local sig = { w, fill }
-  for _, p in ipairs(left) do sig[#sig + 1] = p[1] .. "\1" .. tostring(p[2]) .. "\1" .. tostring(p[3]) end
-  sig[#sig + 1] = "\2"
-  for _, p in ipairs(right or {}) do sig[#sig + 1] = p[1] .. "\1" .. tostring(p[2]) .. "\1" .. tostring(p[3]) end
+  -- the pieces as they'll be seen: cut off at the edge, then compared
+  local right_len = 0
+  for _, p in ipairs(right or {}) do right_len = right_len + #p[1] end
+  local limit, x, seen, sig = w - right_len, 1, {}, { w }
+  local function piece(text, fg, bg)
+    if #text == 0 then return end
+    fg, bg = fg or colors.white, bg or fill
+    local before = seen[#seen]
+    local blank = not text:find("%S")
+    -- (joined with the piece before it if you couldn't tell them apart)
+    if before and before[3] == bg and (before[2] == fg or blank or before.blank) then
+      if before.blank then before[2] = fg end
+      before[1], before.blank = before[1] .. text, before.blank and blank
+    else seen[#seen + 1] = { text, blank and colors.white or fg, bg, blank = blank } end
+  end
+  for _, p in ipairs(left) do
+    local text = p[1]:sub(1, math.max(0, limit - x + 1))
+    piece(text, p[2], p[3])
+    x = x + #text
+  end
+  piece(string.rep(" ", limit - x + 1))
+  for _, p in ipairs(right or {}) do piece(p[1], p[2], p[3]) end
+  for _, p in ipairs(seen) do sig[#sig + 1] = p[1] .. "\1" .. (p.blank and "" or p[2]) .. "\1" .. p[3] end
   sig = table.concat(sig, "\3")
   row_cache[t] = row_cache[t] or {}
   if row_cache[t][y] == sig then return end
   row_cache[t][y] = sig
-  local right_len = 0
-  for _, p in ipairs(right or {}) do right_len = right_len + #p[1] end
-  local limit = w - right_len
   t.setCursorPos(1, y)
-  local x = 1
-  for _, p in ipairs(left) do
-    local text = p[1]
-    if x + #text - 1 > limit then text = text:sub(1, math.max(0, limit - x + 1)) end
-    if #text > 0 then
-      set_colors(t, p[2] or colors.white, p[3] or fill)
-      t.write(text)
-      x = x + #text
-    end
-  end
-  if x <= limit then
-    set_colors(t, colors.white, fill)
-    t.write(string.rep(" ", limit - x + 1))
-  end
-  for _, p in ipairs(right or {}) do
-    set_colors(t, p[2] or colors.white, p[3] or fill)
+  for _, p in ipairs(seen) do
+    set_colors(t, p[2], p[3])
     t.write(p[1])
   end
 end
@@ -628,8 +478,8 @@ end
 
 local function lane_progress(lane)
   local m = miners[lane]
-  if current_chunk == 0 and not all_home then return 0 end
-  if all_home or (done[lane] or 0) >= current_chunk then return 1 end
+  if not started then return 0 end
+  if finished or (done[lane] or 0) >= current_chunk then return 1 end
   local c = plan[current_chunk]
   if c and m.chunk == ckey(c.a, c.b) and m.pass and passes() then
     return math.min((m.pass - 1) / passes(), 1)
@@ -650,34 +500,21 @@ end
 -- Monitor dashboard -----------------------------------------------------------
 local mon
 -- Touch buttons on the monitor: { y=, x1=, x2=, name= } (see touched() in
--- ui_loop). The main computer may sit up a tall tower (radio range), so
--- everything can be done from the monitor.
+-- main_loop).
 local buttons = {}
-local confirm_update_until = 0
-local panel -- the settings panel while it's open: { chunks=, mined= }
+local new_monitor = true -- (look for the monitor before the next draw)
+local panel -- the settings panel while it's open: { chunks=, max=, attack=, mined= }
 
--- Adds a row's pieces one at a time, remembering where buttons are.
-local function button_row(y)
-  local r = { pieces = {}, x = 1 }
-  function r.text(text, fg, bg)
-    table.insert(r.pieces, { text, fg or colors.white, bg })
-    r.x = r.x + #text
+local function find_monitor_name()
+  for _, name in ipairs(peripheral.getNames()) do
+    if peripheral.hasType(name, "monitor") then return name end
   end
-  function r.button(label, name, bg)
-    table.insert(buttons, { y = y, x1 = r.x, x2 = r.x + #label - 1, name = name })
-    r.text(label, colors.white, bg or colors.gray)
-  end
-  return r
 end
 
 local function find_monitor()
-  mon = nil
-  for _, name in ipairs(peripheral.getNames()) do
-    if peripheral.getType(name) == "monitor" then
-      mon = peripheral.wrap(name)
-      break
-    end
-  end
+  new_monitor = false
+  local name = find_monitor_name()
+  mon = name and peripheral.wrap(name)
   if not mon then return end
   -- use the biggest text that still fits the whole dashboard
   for _, scale in ipairs({ 1.5, 1, 0.5 }) do
@@ -685,54 +522,17 @@ local function find_monitor()
     local w, h = mon.getSize()
     if w >= 60 and h >= 32 then break end
   end
+  mon.setBackgroundColor(colors.black)
+  mon.clear()
+  forget_screen(mon)
 end
 
-local advance -- (with the fleet control code below)
-
-local function do_start()
-  if started then return end
-  if not next(miners) then
-    add_log("control", "Can't start: no turtles registered yet.")
-    return
-  end
-  started = true
-  started_at = os.clock()
-  panel = nil -- (a settings panel left open closes)
-  build_plan()
-  current_chunk, loaders_out, last_next, done, arrived = 0, {}, nil, {}, {}
-  local lanes = sorted_lanes()
-  local n = 0
-  for k in pairs(mined) do n = n + 1 end
-  add_log("control", string.format("Started %d lanes: rings 1-%d, down to bedrock (%d chunks finished before).",
-    #lanes, chunks, n))
-  for _, lane in ipairs(lanes) do
-    queue_send(miners[lane].id, { cmd = "start", id = lane }, PROTOCOL)
-    miners[lane].status = "starting"
-    miners[lane].at_home = nil
-    miners[lane].confirmed = nil
-    miners[lane].stop_heard, miners[lane].stop_sent = nil, nil
-  end
-  save_run()
-  advance()
-end
-
-local tell_stop -- (defined with the fleet control code below)
-
-local recalled = false
-local do_recall -- (with the fleet control code below)
-
-local function do_stop()
-  if not started or stop_requested or finished then return end
-  stop_requested = true
-  add_log("control", "Stop requested: lanes finish their current pass and go home.")
-  save_run()
-  for lane in pairs(miners) do tell_stop(lane) end
-end
+local do_start -- (with the fleet control code below)
 
 -- The settings panel (SET): big text and big buttons at the bottom of the
 -- monitor, where you stand. The monitor switches to the largest text that
 -- fits it while it's open.
-local PANEL_W, PANEL_H = 40, 20
+local PANEL_W, PANEL_H = 40, 22
 local panel_scaled = false
 
 local function center(text, width)
@@ -795,15 +595,20 @@ local function draw_panel(t)
   end
   line({ { center("SETTINGS", PANEL_W), colors.yellow } })
   line({})
-  setting("Mine up to ring", panel.chunks, "c", "ring 1 = the 8 chunks around the base")
-  line({ { " Finished chunks on the map: " .. panel.mined, colors.white } })
+  local need = needed_chunks(panel.chunks)
+  setting("Mine up to ring", panel.chunks, "c",
+    string.format("needs %d chunks loaded (%dx%d)", need, 2 * panel.chunks + 1, 2 * panel.chunks + 1))
+  setting("Use at most this many chunks", panel.max, "m",
+    need > panel.max and "TOO FEW for these rings" or "the FTB Chunks force-load limit")
   boxes({
+    { label = panel.attack and "ATTACK MOBS: ON" or "ATTACK MOBS: off", w = 18, name = "attack",
+      bg = panel.attack and colors.orange or colors.gray },
+    { label = "", w = 2 },
     { label = panel.reset and "MAP CLEARED" or (panel.confirm_reset and "SURE?" or "START OVER"),
       w = 14, name = panel.confirm_reset and "reset2" or "reset",
       bg = panel.confirm_reset and colors.orange or colors.gray },
   })
-  line({ { " (start over: every chunk gets checked again)", colors.lightGray } })
-  line({})
+  line({ { " START OVER checks all " .. panel.mined .. " mined chunks", colors.lightGray } })
   boxes({
     { label = "SAVE", w = 14, name = "save", bg = colors.green },
     { label = "", w = 4 },
@@ -813,7 +618,9 @@ local function draw_panel(t)
 end
 
 local function draw_monitor()
+  if new_monitor then find_monitor(); panel_scaled = false end
   local t = mon
+  if not t then return end
   if panel and not started then
     draw_panel(t)
     return
@@ -822,9 +629,6 @@ local function draw_monitor()
     panel_scaled = false
     find_monitor()
     t = mon
-    t.setBackgroundColor(colors.black)
-    t.clear()
-    forget_screen(t)
   end
   local w, h = t.getSize()
   local y = 1
@@ -857,7 +661,7 @@ local function draw_monitor()
   end
   add(" LOG ", "logs", colors.lightGray)
   add(" ", nil, nil)
-  if started and not finished and not recalled then
+  if started and not recalled then
     if os.clock() < confirm_recall_until then
       add(" RECALL? ", "confirm_recall", colors.orange)
     else
@@ -888,12 +692,16 @@ local function draw_monitor()
 
   -- Settings and overall progress through the current chunk.
   local frac = chunk_progress()
-  local prefix = string.format(" Depth %s   Chunk ", depth_text())
+  local prefix = string.format(" Depth %s   Chunk ", depth or "?")
   local pieces = { { prefix, colors.lightGray } }
   add_bar(t, pieces, frac, math.max(10, w - #prefix - 6))
   table.insert(pieces, { string.format(" %3d%%", math.floor(frac * 100 + 0.5)), colors.white })
   row(t, y, pieces)
-  y = y + 2
+  y = y + 1
+  local need = needed_chunks(chunks)
+  row(t, y, { { string.format(" Force-load %d chunks (%dx%d, base in the middle)  limit %d", need,
+    2 * chunks + 1, 2 * chunks + 1, max_chunks), need > max_chunks and colors.red or colors.lightGray } })
+  y = y + 1
 
   -- Lane table.
   local wide = w >= 80
@@ -963,13 +771,13 @@ local function draw_monitor()
   y = y + 1
   local lanes = sorted_lanes()
   if #lanes == 0 then
-    row(t, y, { { "  No turtles registered yet. Start the miners (m <lane>).", colors.lightGray } })
+    row(t, y, { { "  No turtles registered yet. Set them up with join.", colors.lightGray } })
     y = y + 1
   end
   for _, lane in ipairs(lanes) do
     if y > h then break end
     local m = miners[lane]
-    local quiet = started and m.seen and os.clock() - m.seen > 300 and not all_home
+    local quiet = started and m.seen and os.clock() - m.seen > 900
     pieces = {
       { pad(" " .. lane, 4), colors.white },
       -- "T": this lane throws junk in its trash can
@@ -995,7 +803,7 @@ local function draw_monitor()
 
   -- Service turtle panel.
   -- (idle at home it says nothing, on purpose: only silence while busy is odd)
-  local quiet = started and service.seen and os.clock() - service.seen > 300
+  local quiet = started and service.seen and os.clock() - service.seen > 1800
     and service.state ~= "idle at home"
   local stock_low = service.stock and service.stock < 16
   local service_rows = {
@@ -1008,11 +816,13 @@ local function draw_monitor()
     {
       { "          " },
       { pad("fuel " .. (service.fuel or "?"), 14), colors.white },
-      { pad("coal stock " .. (service.stock or "?"), 17), stock_low and colors.red or colors.white },
+      { pad("fuel items " .. (service.stock or "?"), 17), stock_low and colors.red or colors.white },
       { pad("seen " .. ago(service.seen), 12), quiet and colors.red or colors.lightGray },
       { service.ver or "?", service.ver == served_version("service") and colors.lime or colors.red },
     },
     { { "          last: " .. (service.last_text or "-"), colors.lightGray } },
+    { { " LEFT     ", colors.orange }, { skipped_n .. " blocks standing", skipped_n > 0 and colors.yellow or colors.white },
+      { skipped_last and "  last: " .. skipped_last or "", colors.lightGray } },
   }
   for _, pieces_row in ipairs(service_rows) do
     if y <= h then
@@ -1045,14 +855,14 @@ local function draw_monitor()
   row(t, title_row, title, right, colors.gray)
 end
 
--- Computer screen (51x19): compact view, same as before plus the latest log.
+-- Computer screen (51x19): compact view plus the latest log.
 local function draw_terminal()
   local t = term
   local w, h = t.getSize()
   local state, state_color = run_state()
   row(t, 1, {
     { VERSION .. " ", colors.lightBlue },
-    { string.format("D=%s %s ", depth_text(), where_text()), colors.white },
+    { string.format("D=%s %s ", depth or "?", where_text()), colors.white },
     { state, state_color },
   })
   local y = 2
@@ -1072,9 +882,7 @@ local function draw_terminal()
     last and last.warn and colors.red or colors.lightGray } })
   local help
   if not started then
-    help = "ENTER start U update C settings L logs (" .. #sorted_lanes() .. " ready)"
-  elseif all_home then
-    help = "Done."
+    help = "ENTER start  U update  C settings  L logs (" .. #sorted_lanes() .. " ready)"
   elseif finished or stop_requested then
     help = "Finishing up... (Q = quit)"
   else
@@ -1084,155 +892,74 @@ local function draw_terminal()
   row(t, h, { { help, colors.yellow } })
 end
 
+-- Drawing: never more than once a second. redraw() asks for one; the main
+-- loop below draws as soon as it may.
 local last_draw = -math.huge
 local last_draw_error
-local redraw_due = false
-local function draw_all(force)
-  if not force and os.clock() - last_draw < 1 then
-    if not redraw_due then
-      redraw_due = true
-      os.queueEvent("redraw") -- (maintenance_loop draws it a second later)
-    end
-    return
-  end
-  redraw_due = false
+local dirty, draw_timer = false, nil
+local function redraw() dirty = true end
+local function draw_if_due()
+  if not dirty or draw_timer then return end
+  local wait = last_draw + 1 - os.clock()
+  if wait > 0 then draw_timer = os.startTimer(wait) return end
+  dirty = false
   last_draw = os.clock()
   draw_terminal()
-  if mon then
+  if mon or new_monitor then
     local ok, err = pcall(draw_monitor)
-    if not ok then
-      -- e.g. the monitor was broken or resized mid-draw
+    if not ok then -- e.g. the monitor was broken or resized mid-draw
       if err ~= last_draw_error then
         last_draw_error = err
         add_log("control", "Display error: " .. tostring(err))
       end
-      find_monitor()
+      new_monitor = true
     end
   end
 end
 
 -- Fleet control ---------------------------------------------------------------
--- Chunks the turtles may travel through: finished and loaded (ring 1 is
--- always loaded; further out only while its loader is in).
+-- An order to a miner carries a number; its next report says the last one it
+-- got. No report of it for a while: we send it again (see maintain).
+local order_no = 0
+local function order(lane, msg)
+  local m = miners[lane]
+  order_no = math.max(order_no + 1, math.floor(os.epoch("utc") / 1000))
+  msg.id, msg.order = lane, order_no
+  m.order = { msg = msg, at = os.clock(), wait = 90 }
+  queue_send(m.id, msg, PROTOCOL)
+end
+
 local function open_list()
   local list = {}
   for k in pairs(mined) do
     local a, b = k:match("^(%-?%d+),(%-?%d+)$")
     a, b = tonumber(a), tonumber(b)
-    local loaded = ring_of(a, b) <= 1
-    for _, t in ipairs(loaders_out) do
-      if t[1] == a and t[2] == b then loaded = true end
-    end
-    if loaded then list[#list + 1] = { a, b } end
+    if ring_of(a, b) <= chunks then list[#list + 1] = { a, b } end
   end
+  for j in pairs(redo) do list[#list + 1] = { plan[j].a, plan[j].b } end
   return list
 end
 
-local function send(lane, msg)
-  queue_send(miners[lane].id, msg, PROTOCOL)
+local function job()
+  local c = plan[current_chunk]
+  return { seq = current_chunk, a = c.a, b = c.b, d = c.d, ring = c.ring, idx = c.idx }
 end
 
--- Re-sent now and then (see maintenance_loop) until the lane says it's
--- heading home: it may have been restarting when the first one came.
-function tell_stop(lane)
-  send(lane, { cmd = "stop", id = lane, open = open_list() })
-  miners[lane].stop_sent = os.clock()
-  if not stopped[lane] then
-    stopped[lane] = true
-    miners[lane].status = "stopped, going home"
-    save_run()
-  end
+local run_lists
+local function send_start(lane)
+  run_lists = run_lists or read_lists()
+  if not run_lists then return end
+  miners[lane].home = nil
+  miners[lane].status = "starting"
+  order(lane, { cmd = "start", lists = run_lists, attack = attack, rings = chunks, service = service.id,
+    job = job(), open = open_list() })
 end
-
--- RECALL: like STOP, but the lanes drop what they're doing and come home
--- at once (lane 0 still takes the loaders back after).
-function do_recall()
-  if not started or finished or recalled then return end
-  recalled, stop_requested = true, true
-  add_log("control", "RECALL: every turtle comes home now.")
-  save_run()
-  for lane in pairs(miners) do
-    send(lane, { cmd = "recall", id = lane, open = open_list() })
-    stopped[lane] = true
-    miners[lane].stop_sent = os.clock()
-    miners[lane].status = "recalled, going home"
-  end
+local function send_next_chunk(lane)
+  order(lane, { cmd = "next_chunk", job = job(), open = open_list() })
 end
-
-local function all_stopped()
-  for lane in pairs(miners) do
-    if not stopped[lane] then return false end
-  end
-  return true
-end
-
-local function check_all_home()
-  if all_home or not next(miners) then return end
-  for _, m in pairs(miners) do
-    -- m.confirmed: the lane said so since we booted (after a server crash
-    -- our saved notes can be ahead of the world)
-    if not (m.home and m.confirmed) then return end
-  end
-  all_home = true
-  clear_run() -- the run is over: next boot starts fresh
-  if update_staged() then
-    add_log("control", "All lanes are home. Installing the downloaded update...")
-    draw_all(true)
-    apply_update()
-  end
-  add_log("control", "All lanes are home. The next run starts with ENTER or START.")
-  -- ready for the next run with the same settings
-  started, started_at = false, nil
-  current_chunk = 0
-  loaders_out, last_next = {}, nil
-  recalled = false
-  done, stopped = {}, {}
-  stop_requested, finished, last_chunk, all_home = false, false, false, false
-  for _, m in pairs(miners) do
-    m.home, m.at_home, m.confirmed, m.pass, m.chunk = nil, nil, nil, nil, nil
-    m.status = "finished"
-  end
-end
-
--- Between runs, a turtle started by the boot loader that reports an old
--- program version is told to reboot (it fetches the new one as it boots).
-local nudges = {} -- [computer id] = { count=, at= }
-local function nudge_if_outdated(sender, role, version, who)
-  if started or not version then return end
-  local p = live_program(ROLE_PROGRAM[role])
-  if not p or p.sum == version then return end
-  local n = nudges[sender] or { count = 0, at = -math.huge }
-  if n.count >= 3 or os.clock() - n.at < 30 then return end
-  n.count, n.at = n.count + 1, os.clock()
-  nudges[sender] = n
-  queue_send(sender, { cmd = "update_reboot" }, DEPLOY_PROTOCOL)
-  add_log("control", "Telling " .. who .. " to reboot into the newest version.")
-end
-
--- Every chunk from ring 2 out needs a Spot Loader while the fleet works
--- in it or goes through it. Lane 0 puts it in from the chunk next door.
-local function has_loader(a, b)
-  for _, t in ipairs(loaders_out) do
-    if t[1] == a and t[2] == b then return true end
-  end
-  return false
-end
-
--- Loaders needed to work on plan[j]: the spoke out to its ring, then its
--- ring from the spoke round to it (the way the fleet came).
-local function loaders_for(j)
-  local c, list = plan[j], {}
-  for b = 2, c.ring do
-    if not has_loader(0, b) then list[#list + 1] = { 0, b, 0, b } end
-  end
-  if c.ring >= 2 then
-    local first = j - c.idx + 1
-    for k = first + 1, j do
-      local x = plan[k]
-      if not has_loader(x.a, x.b) then list[#list + 1] = { x.a, x.b, x.d, x.ring } end
-    end
-  end
-  return list
+-- finish: the run is complete (a miner still busy ends its chunk first)
+local function send_stop(lane)
+  order(lane, { cmd = recalled and "recall" or "stop", finish = not stop_requested or nil, open = open_list() })
 end
 
 local function next_unfinished(after)
@@ -1241,534 +968,460 @@ local function next_unfinished(after)
   end
 end
 
--- Sends the fleet to plan[j]. At a ring change lane 0 first takes the
--- finished ring's loaders back (not the spoke's), once everyone else has
--- left that ring.
-local function go_to_chunk(j)
-  local c = plan[j]
-  local prev = plan[current_chunk]
-  local l0 = { place = {}, collect = {} }
-  local open_before = open_list()
-  if prev and c.ring > prev.ring then
-    local keep = {}
-    for i = #loaders_out, 1, -1 do
-      local t = loaders_out[i]
-      if t[4] == prev.ring and not (t[1] == 0 and t[2] > 0) then -- (not the spoke's)
-        l0.collect[#l0.collect + 1] = t
-      end
-    end
-    for _, t in ipairs(loaders_out) do
-      if not (t[4] == prev.ring and not (t[1] == 0 and t[2] > 0)) then keep[#keep + 1] = t end
-    end
-    if #l0.collect > 0 then
-      l0.collect_open = open_before
-      l0.wait_clear = true
-      loaders_out = keep
-    end
-  end
-  for _, t in ipairs(loaders_for(j)) do
-    l0.place[#l0.place + 1] = t
-    loaders_out[#loaders_out + 1] = t
-  end
-  l0.place_open = open_list()
-  current_chunk = j
-  arrived = {}
-  last_next = { cmd = "next_chunk", seq = j, ring = c.ring, idx = c.idx, count = c.count,
-    a = c.a, b = c.b, d = c.d, open = open_list(), travel_open = open_before, l0 = l0 }
-  -- one message every lane hears at once (they all set off together)
-  queue_send(nil, last_next, PROTOCOL)
-  local others = false
-  for lane in pairs(miners) do if lane ~= 0 then others = true end end
-  if l0.wait_clear and not others and miners[0] then
-    send(0, { cmd = "clear", id = 0, seq = j })
-  end
-  add_log("control", string.format("Ring %d, chunk %d/%d (%d,%d): off we go.", c.ring, c.idx, c.count, c.a, c.b))
-  for lane in pairs(miners) do
-    miners[lane].status = "to chunk " .. ckey(c.a, c.b)
-    miners[lane].pass = nil
-  end
+local function end_run(why)
+  finished = true
+  add_log("control", why)
+  for lane in pairs(miners) do send_stop(lane) end
   save_run()
 end
 
--- Called when a lane reports its part done: if everyone has, the chunk is
--- finished; then the next one, or the run is over.
-function advance()
+local function go_to_chunk(j)
+  local c = plan[j]
+  current_chunk = j
+  add_log("control", string.format("Ring %d, chunk %d/%d (%d,%d): off we go.", c.ring, c.idx, c.count, c.a, c.b))
+  save_run()
+end
+
+-- If every lane has done its part, the chunk is finished: on to the next.
+local function advance()
+  if not started then return end
+  for j in pairs(redo) do
+    local all = true
+    for lane in pairs(miners) do if (done[lane] or 0) < j then all = false end end
+    if all then
+      redo[j] = nil
+      mined[ckey(plan[j].a, plan[j].b)] = true
+      save_map()
+      save_run()
+    end
+  end
+  if finished then return end
   local c = plan[current_chunk]
-  if c then
-    for lane in pairs(miners) do
-      if (done[lane] or 0) < current_chunk then return end
-    end
-    mined[ckey(c.a, c.b)] = true
-    save_map()
-    add_log("control", string.format("Chunk (%d,%d) finished (ring %d, %d/%d).", c.a, c.b, c.ring, c.idx, c.count))
+  for lane in pairs(miners) do
+    if (done[lane] or 0) < current_chunk then return end
   end
+  mined[ckey(c.a, c.b)] = true
+  save_map()
+  add_log("control", string.format("Chunk (%d,%d) finished (ring %d, %d/%d).", c.a, c.b, c.ring, c.idx, c.count))
   local j = next_unfinished(current_chunk)
-  if stop_requested or last_chunk or not j then
-    finished = true
-    if stop_requested then
-      add_log("control", "Stopped. Lanes are heading home.")
-    else
-      add_log("control", "Run complete: rings 1-" .. chunks .. " are mined. Lanes are heading home.")
-    end
-    for lane in pairs(miners) do tell_stop(lane) end
-    save_run()
-    return
+  if stop_requested then end_run("Stopped. Lanes are heading home.")
+  elseif not j then end_run("Run complete: rings 1-" .. chunks .. " are mined. Lanes are heading home.")
+  else
+    go_to_chunk(j)
+    for _, lane in ipairs(sorted_lanes()) do send_next_chunk(lane) end
   end
+end
+
+function do_start()
+  if started then return end
+  local function refuse(why) add_log("control", "NOT STARTED: " .. why) end
+  local absent = {}
+  for lane = 0, CHUNK - 1 do if not miners[lane] then absent[#absent + 1] = lane end end
+  if #absent > 0 then -- (without one of them a strip of every chunk would stay)
+    return refuse("no word yet from lane " .. table.concat(absent, ", ") .. ".")
+  end
+  local need = needed_chunks(chunks)
+  if need > max_chunks then
+    return refuse(string.format("rings 1-%d need %d chunks (%dx%d), but the limit is %d. Change it with SET.",
+      chunks, need, 2 * chunks + 1, 2 * chunks + 1, max_chunks))
+  end
+  local l, why = read_lists()
+  if not l then return refuse(why) end
+  run_lists = l
+  -- all start spots must be in one row, in the order of their numbers
+  local first
+  for _, lane in ipairs(sorted_lanes()) do
+    local p = miners[lane].pos
+    if not p then return refuse("lane " .. lane .. " hasn't said where it is. Reboot it.") end
+    first = first or { x = p.x - lane, y = p.y, z = p.z }
+    if p.x - lane ~= first.x or p.y ~= first.y or p.z ~= first.z then
+      return refuse(string.format("the miners don't line up: lane %d is at %d %d %d, but should be at %d %d %d.",
+        lane, p.x, p.y, p.z, first.x + lane, first.y, first.z))
+    end
+  end
+  if first.x % CHUNK_SIZE ~= 0 or first.z % CHUNK_SIZE ~= CHUNK_SIZE - 1 then
+    return refuse(string.format("lane 0 (%d %d %d) isn't in the south-west corner of a chunk.", first.x, first.y, first.z))
+  end
+  if first.y + 64 < #sorted_lanes() + 8 then
+    return refuse("the home row is too close to the bottom of the world: put it " .. #sorted_lanes() + 8 .. " or more blocks above y=-64.")
+  end
+  build_plan()
+  local j = next_unfinished(0)
+  if not j then return refuse("rings 1-" .. chunks .. " are finished. Mine more rings, or START OVER (SET).") end
+  started, started_at = true, os.clock()
+  stop_requested, recalled, finished, done, redo, panel = false, false, false, {}, {}, nil
+  local lanes = sorted_lanes()
+  add_log("control", string.format("Started %d lanes: rings 1-%d. All %d chunks (%dx%d) must be force-loaded.",
+    #lanes, chunks, need, 2 * chunks + 1, 2 * chunks + 1))
+  if not service.id then add_log("control", "The service turtle is missing: nobody will unload the miners.") end
   go_to_chunk(j)
+  for _, lane in ipairs(lanes) do send_start(lane) end
+  os.queueEvent("maintain")
 end
 
--- Lane 0 may take the loaders back once every other lane is home and the
--- service turtle is back on its home row with nothing to do.
-local function may_collect(lane)
-  local waiting = {}
-  for other, m in pairs(miners) do
-    -- on its start spot (maybe still unloading) is out of the way too
-    if other ~= lane and not ((m.home and m.confirmed) or m.at_home) then
-      table.insert(waiting, "lane " .. other)
-    end
-  end
-  table.sort(waiting)
-  -- the service turtle only has to be on its home row (out of the lanes)
-  if not service.on_row then
-    table.insert(waiting, "the service turtle")
-  end
-  return #waiting == 0, waiting
+local function do_stop()
+  if not started or stop_requested or finished then return end
+  stop_requested = true
+  add_log("control", "Stop: lanes finish their current pass and go home.")
+  for lane in pairs(miners) do send_stop(lane) end
+  save_run()
 end
 
-local function handle(sender, msg)
-  if type(msg) ~= "table" or type(msg.id) ~= "number" then return end
-  local lane = msg.id
-  local m = miners[lane]
+-- Like STOP, but the lanes drop what they're doing and come home at once
+local function do_recall()
+  if not started or recalled then return end
+  recalled, stop_requested = true, true
+  add_log("control", "RECALL: every miner comes home now.")
+  for lane in pairs(miners) do send_stop(lane) end
+  save_run()
+end
 
-  if msg.cmd == "hello" then
-    nudge_if_outdated(sender, "miner", msg.version, "lane " .. lane)
-    if m and m.id == sender then m.ver = msg.ver or "old" end
-    if not started then
-      if m and m.id ~= sender then
-        add_log("control", "Two turtles claim lane " .. lane .. "! Check their lane numbers.")
-      end
-      if not m then add_log("control", "Lane " .. lane .. " registered.") end
-      local changed = not m or m.id ~= sender
-      miners[lane] = m or {}
-      miners[lane].id = sender
-      miners[lane].status = "registered"
-      miners[lane].seen = os.clock()
-      miners[lane].ver = msg.ver or miners[lane].ver
-      if changed or not msg.registered then send(lane, { cmd = "registered", id = lane }) end
-      if changed then save_run() end
-    elseif not m and not finished and not stop_requested then
-      -- a lane that turned up after START (e.g. still fetching its
-      -- program): join the run at the current chunk
-      add_log("control", "Lane " .. lane .. " registered late: joining the run.")
-      miners[lane] = { id = sender, status = "starting", seen = os.clock() }
-      send(lane, { cmd = "start", id = lane })
-      save_run()
-    elseif m and m.id == sender and not finished and not stop_requested and not stopped[lane] then
-      -- it missed the start message, or was reset with "here": (re)join
-      -- the run at the current chunk
-      m.home, m.at_home, m.confirmed = nil, nil, nil
-      send(lane, { cmd = "start", id = lane })
-    elseif m and m.id == sender and not (m.home and m.confirmed) then
-      -- A turtle only says hello when it has no run left: this one is on
-      -- its start spot. (Its "finished" may have been lost in a restart.)
-      m.home, m.confirmed = true, true
-      m.status = "finished"
-      save_run()
-      check_all_home()
-    end
-    return
+local function known_ids()
+  local ids = {}
+  for _, lane in ipairs(sorted_lanes()) do ids[#ids + 1] = miners[lane].id end
+  if service.id then ids[#ids + 1] = service.id end
+  return ids
+end
+
+-- Installs a downloaded update (only between runs): the turtles reboot one
+-- by one, a second apart, and fetch their new programs from us.
+local function apply_update()
+  install_staged()
+  if run_changed then write_run() end
+  for _, id in ipairs(known_ids()) do queue_send(id, { cmd = "update_reboot" }, DEPLOY_PROTOCOL) end
+  while out_queue[1] do send_next() end
+  sleep(1)
+  os.reboot()
+end
+
+local function check_all_home()
+  if not started or not (finished or stop_requested) or not next(miners) then return end
+  for _, m in pairs(miners) do if not m.home then return end end
+  started, started_at, finished, stop_requested, recalled = false, nil, false, false, false
+  run_lists = nil
+  for _, m in pairs(miners) do m.home, m.pass, m.chunk, m.order, m.status = nil, nil, nil, nil, "finished" end
+  save_run()
+  add_log("control", "All lanes are home. The next run starts with ENTER or START.")
+  if update_staged() then
+    add_log("control", "Installing the downloaded update...")
+    apply_update()
   end
+end
 
-  -- everything else must come from a registered turtle
-  if not m or m.id ~= sender then return end
+-- Between runs, a turtle with an older program is told to reboot.
+local nudges = {}
+local function nudge(sender, role, sum, who)
+  local p = live[ROLE_PROGRAM[role]]
+  if started or not sum or not p or p.sum == sum or (nudges[sender] or 0) >= 2 then return end
+  nudges[sender] = (nudges[sender] or 0) + 1
+  queue_send(sender, { cmd = "update_reboot" }, DEPLOY_PROTOCOL)
+  add_log("control", "Telling " .. who .. " to reboot into the newest version.")
+end
+
+-- A miner without a run says hello (it's on its start spot).
+local function hello(sender, lane, msg)
+  local m, h = miners[lane], msg.hello
+  if m and m.id ~= sender then
+    if m.seen and os.clock() - m.seen < 120 then
+      add_log("control", "Two turtles claim lane " .. lane .. "! Check their lane numbers.")
+    end
+    m.id = sender
+    save_run()
+  end
+  if not m then
+    add_log("control", "Lane " .. lane .. " registered.")
+    m = { id = sender }
+    miners[lane] = m
+    save_run()
+  end
+  if h.pos and not (m.pos and m.pos.x == h.pos.x and m.pos.y == h.pos.y and m.pos.z == h.pos.z) then
+    m.pos = h.pos
+    save_run()
+  end
   m.seen = os.clock()
+  if not started then
+    m.status = "registered"
+    if h.new then queue_send(sender, { cmd = "registered", id = lane, service = service.id }, PROTOCOL) end
+    nudge(sender, "miner", msg.version, "lane " .. lane)
+  elseif finished or stop_requested then
+    if h.new then queue_send(sender, { cmd = "registered", id = lane, service = service.id }, PROTOCOL) end
+    m.home, m.status, m.order = true, "finished", nil
+    save_run()
+  else
+    -- it missed the start, came late, or was reset: (re)join the run
+    done[lane] = nil
+    send_start(lane)
+  end
+end
 
-  if msg.cmd == "may_collect" then
-    local ok, waiting = may_collect(lane)
-    if ok then
-      if m.status ~= "collecting loaders" then
-        add_log("control", "Everyone else is home: lane " .. lane .. " is picking up the loaders.")
-      end
-      m.status = "collecting loaders"
-      local list = {}
-      for i = #loaders_out, 1, -1 do list[#list + 1] = loaders_out[i] end
-      send(lane, { cmd = "collect", id = lane, list = list, open = open_list() })
-    else
-      m.status = "waiting for " .. waiting[1]
+local function note_skipped(lane, list)
+  local new = {}
+  for _, b in ipairs(list) do
+    local at = b.x .. " " .. b.y .. " " .. b.z
+    if not skipped[at] then
+      skipped[at], skipped_n, skipped_last = true, skipped_n + 1, at .. " " .. b.name
+      new[#new + 1] = skipped_last
     end
-  elseif msg.cmd == "chunk_done" then
-    local seq = tonumber(msg.seq) or 0
-    if (done[lane] or 0) < seq then
-      done[lane] = seq
+  end
+  if #new == 0 then return end
+  local h = fs.open(SKIP_FILE, "a")
+  h.write(table.concat(new, "\n") .. "\n")
+  h.close()
+  add_log("lane " .. lane, "Left standing: " .. new[1] .. (#new > 1 and " and " .. #new - 1 .. " more" or ""))
+end
+
+local function miner_status(sender, msg)
+  local lane = msg.id
+  if type(msg.skipped) == "table" then note_skipped(lane, msg.skipped) end
+  for _, text in ipairs(msg.texts or {}) do add_log("lane " .. lane, text) end
+  local m = miners[lane]
+  if not m or m.id ~= sender then
+    if msg.hello then hello(sender, lane, msg)
+    elseif msg.running and not m then
+      -- on a run we know nothing about (e.g. "c new"): it comes home first
+      m = { id = sender }
+      miners[lane] = m
+      save_run()
+    else return end
+    m = miners[lane]
+  elseif msg.hello then hello(sender, lane, msg) end
+  m.seen, m.ver = os.clock(), msg.ver
+  if msg.state and (msg.running or not started) then m.status = msg.state end
+  local info = msg.info or {}
+  m.chunk, m.pass, m.y, m.fuel, m.trash = info.chunk, info.pass, info.y, info.fuel, info.trash
+  if type(info.depth) == "number" and info.depth ~= depth then depth = info.depth; save_run() end
+  if m.order and (msg.got or 0) >= m.order.msg.order then m.order = nil end
+  if msg.running and not m.order then
+    if m.home then m.home = nil; save_run() end
+    local seq = msg.chunk_done
+    if seq and started and seq > (done[lane] or 0) then done[lane] = seq; save_run() end
+    -- (after a crash a miner can be back in a chunk it had finished)
+    if not seq and type(msg.seq) == "number" and started and (done[lane] or 0) >= msg.seq then
+      done[lane] = msg.seq - 1
+      for j = math.max(1, msg.seq), current_chunk do
+        local id = ckey(plan[j].a, plan[j].b)
+        if mined[id] then mined[id], redo[j] = nil, true end
+      end
+      save_map()
       save_run()
     end
-    if finished or stop_requested then
-      tell_stop(lane)
-    elseif seq < current_chunk and last_next then
-      -- behind (it missed the message, or was restarted): send it again
-      local copy = {}
-      for k, v in pairs(last_next) do copy[k] = v end
-      copy.id = lane
-      send(lane, copy)
-    elseif current_chunk > 0 then
-      m.status = "chunk " .. (plan[current_chunk] and ckey(plan[current_chunk].a, plan[current_chunk].b) or "?")
-        .. " done, waiting"
-      advance()
-    end
-  elseif msg.cmd == "arrived" then
-    -- at a ring change: once everyone else is out of the finished ring,
-    -- lane 0 may take its loaders back
-    if tonumber(msg.seq) == current_chunk then
-      -- (lane 0 sends it too, now and then, while it waits: we answer again)
-      if lane ~= 0 then arrived[lane] = true end
-      local all = true
-      for other in pairs(miners) do
-        if other ~= 0 and not arrived[other] then all = false end
-      end
-      if all and miners[0] then
-        send(0, { cmd = "clear", id = 0, seq = current_chunk })
-        add_log("control", "Everyone is out of the finished ring: lane 0 is taking its loaders back.")
-      end
-    end
+    if seq then advance() end
+    if msg.stopping then -- on its way home
+    elseif not started then if seq then send_stop(lane) end
+    elseif stop_requested or finished then
+      if stop_requested or seq then send_stop(lane) end
+    elseif seq and seq < current_chunk and not m.order then send_next_chunk(lane) end
+  end
+  check_all_home()
+end
+
+local function service_status(sender, msg)
+  local new = service.id ~= sender
+  service.id, service.state, service.lane, service.queue = sender, msg.state, msg.lane, msg.queue
+  service.fuel, service.stock, service.seen, service.ver = msg.fuel, msg.stock, os.clock(), msg.ver
+  if new then save_run() end
+  if new or msg.boot then queue_send(sender, { cmd = "service_known" }, PROTOCOL) end
+  for _, text in ipairs(msg.texts or {}) do
+    service.last_text = text
+    add_log("service", text)
+  end
+  nudge(sender, "service", msg.version, "the service turtle")
+end
+
+local missing_logged
+local function hand_out(sender, msg)
+  local name = ROLE_PROGRAM[msg.role]
+  if msg.cmd ~= "want" or not name then return end
+  local p = live[name]
+  if not p then
+    if not missing_logged then add_log("control", "No programs to give the turtles yet: press U to download them.") end
+    missing_logged = true
+  elseif p.sum == msg.have then queue_send(sender, { cmd = "current", role = msg.role }, DEPLOY_PROTOCOL)
+  else
+    queue_send(sender, { cmd = "program", role = msg.role, code = p.text }, DEPLOY_PROTOCOL)
+    add_log("control", "Sent the newest program to " .. (msg.role == "miner" and "lane " .. tostring(msg.lane) or "the service turtle") .. ".")
   end
 end
 
--- States a lane only ever reports while on its start spot.
-local HOME_STATES = {
-  ["home, unloading"] = true, ["waiting for service"] = true, ["unloading"] = true,
-  ["stopped, at home"] = true, ["finished"] = true,
-}
-
--- States that show a lane got its "stop" (no need to send it again).
-local STOP_HEARD = {
-  ["going home"] = true, ["stopped, at home"] = true, ["home, unloading"] = true,
-  ["finished"] = true, ["waiting to collect loaders"] = true, ["collecting loaders"] = true,
-}
-
--- Status updates from the miners and the service turtle (dashboard only).
-local function handle_status(sender, msg)
-  if type(msg) ~= "table" then return end
-  if msg.cmd == "service" then
-    service.state, service.lane, service.queue = msg.state, msg.lane or nil, msg.queue
-    service.fuel, service.stock, service.seen = msg.fuel, msg.stock, os.clock()
-    service.on_row = msg.on_row
-    nudge_if_outdated(sender, "service", msg.version, "the service turtle")
-    service.ver = msg.ver or "old"
-    for _, text in ipairs(msg.texts or { msg.text }) do
-      service.last_text = text
-      add_log("service", text)
-    end
-  elseif msg.cmd == "status" and type(msg.id) == "number" then
-    local m = miners[msg.id]
-    if m and m.id == sender then
-      m.seen = os.clock()
-      m.ver = msg.ver or "old"
-      local info = msg.info
-      if type(info) == "table" then
-        m.chunk, m.pass, m.y, m.fuel = info.chunk, info.pass, info.y, info.fuel
-        m.trash = info.trash
-        local c = plan[current_chunk]
-        if msg.id ~= 0 and c and type(info.e) == "number" and type(info.n) == "number"
-            and math.floor(info.e / CHUNK_SIZE) == c.a
-            and math.floor(info.n / CHUNK_SIZE) + 1 == c.b
-            and last_next and type(last_next.l0) == "table" and last_next.l0.wait_clear
-            and not arrived[msg.id] then
-          handle(sender, { cmd = "arrived", id = msg.id, seq = current_chunk })
-        end
-        if type(info.depth) == "number" and info.depth ~= depth then
-          depth = info.depth
-          add_log("control", "Bedrock found: mining " .. depth .. " layers deep.")
-          save_run()
-        end
-      end
-      if msg.state == "working" and m.pass then msg.state = "mining pass " .. m.pass end
-      if msg.state then m.status = msg.state end
-      if msg.state and STOP_HEARD[msg.state] then m.stop_heard = true end
-      -- on its start spot (all servicing happens there): out of the way
-      if msg.state then m.at_home = HOME_STATES[msg.state] or nil end
-      if msg.state == "finished" then
-        m.confirmed = true
-        if not m.home then
-          m.home = true
-          save_run()
-        end
-      end
-      if msg.state == "resuming" or msg.state == "recovered after crash" then
-        -- restarted with a run on: not home (a crash may have put it back
-        -- in the tunnel after it had got home)
-        m.at_home, m.confirmed = nil, nil
-        if m.home then
-          m.home = nil
-          save_run()
-        end
-        -- STOP pressed: it may have missed it while restarting. (After a
-        -- normal finish a crash can put a lane back mid-chunk: it mines
-        -- that chunk again and is told to stop when it reports it done.)
-        m.stop_heard = nil
-        if stop_requested then
-          tell_stop(msg.id)
-        elseif stopped[msg.id] then
-          stopped[msg.id] = nil
-          save_run()
-        end
-      end
-    end
-    for _, text in ipairs(msg.texts or { msg.text }) do
-      add_log("lane " .. msg.id, text)
-    end
-    -- what else the lane had to tell us rides along with its status
-    if type(msg.hello) == "table" then
-      handle(sender, { cmd = "hello", id = msg.id, version = msg.hello.version, ver = msg.ver,
-        registered = msg.hello.registered })
-    end
-    if type(msg.chunk_done) == "table" then
-      handle(sender, { cmd = "chunk_done", id = msg.id, seq = msg.chunk_done.seq })
-    end
-    if type(msg.arrived) == "table" then
-      handle(sender, { cmd = "arrived", id = msg.id, seq = msg.arrived.seq })
-    end
-    if msg.may_collect then handle(sender, { cmd = "may_collect", id = msg.id }) end
-    check_all_home()
-  end
-end
-
--- Main ----------------------------------------------------------------------
-local function network_loop()
-  while true do
-    local sender, msg, protocol = rednet.receive() -- (sleeps until one comes)
-    if protocol == PROTOCOL then
-      handle(sender, msg)
-    elseif protocol == STATUS_PROTOCOL then
-      handle_status(sender, msg)
-    end
-    draw_all(false)
-  end
-end
-
--- Uploads text to a paste site (no account needed) and returns its web
--- address, or nil and why not. (pastebin's old API no longer works.)
-local function upload(text)
-  if not http then return nil, "HTTP is turned off on this server" end
-  local r = http.post("https://paste.rs/", text)
-  if r then
-    local url = (r.readAll() or ""):match("https?://%S+")
-    r.close()
-    if url then return url end
-  end
-  r = http.post("https://dpaste.com/api/v2/",
-    "expiry_days=30&content=" .. textutils.urlEncode(text))
-  if r then
-    local url = (r.readAll() or ""):match("https?://%S+")
-    r.close()
-    if url then return url .. ".txt" end
-  end
-  return nil, "paste.rs and dpaste.com both refused (blocked by the server?)"
-end
-
--- L key: every turtle uploads its own log (they report the web address,
--- which lands in our log), and a minute later our log goes up too: that
--- one address has everything.
+-- Logs --------------------------------------------------------------------------
+-- LOG: every turtle uploads its own log to a paste site and tells us the
+-- address; ours, with all addresses in it, follows two minutes later.
 local log_timer
 local function collect_logs()
-  -- (one message that every turtle hears)
-  queue_send(nil, { cmd = "upload_log" }, PROTOCOL)
-  add_log("control", "Asked every turtle to upload its log. The full log goes up in a minute...")
-  log_timer = os.startTimer(60)
+  for _, id in ipairs(known_ids()) do queue_send(id, { cmd = "upload_log" }, PROTOCOL) end
+  for lane, m in pairs(miners) do
+    for _, q in ipairs(out_queue) do if q.id == m.id and q.msg.cmd == "upload_log" then q.msg.id = lane end end
+  end
+  add_log("control", "Asked every turtle to upload its log. The full log goes up in 2 minutes...")
+  log_timer = os.startTimer(120)
 end
 
 local function upload_quarry_log()
-  local text = read_file(LOG_FILE) or ""
-  if #text > 150000 then text = "...(older lines left out)\n" .. text:sub(-150000) end
-  local url, why = upload("Quarry log (" .. VERSION .. "), lanes: " .. #sorted_lanes() .. "\n" .. text)
-  if url then
-    add_log("control", "ALL LOGS: " .. url .. "  <- send this address")
-    local h = fs.open("logs_url.txt", "w")
-    h.writeLine(url)
-    h.close()
-  else
-    add_log("control", "Couldn't upload the log: " .. tostring(why))
-  end
-  draw_all(true)
+  local text = (read_file(LOG_FILE) or ""):sub(-150000)
+  local r = http and http.post("https://paste.rs/", "Quarry log " .. VERSION .. "\n" .. text)
+  local url = r and (r.readAll() or ""):match("https?://%S+")
+  if r then r.close() end
+  add_log("control", url and "ALL LOGS: " .. url .. "  <- send this address" or "Couldn't upload the log.")
 end
 
--- Wakes up for a redraw the throttle held back, and otherwise every 15 s:
--- to refresh the clocks on the dashboard, and to send "stop" again to a
--- lane that hasn't said it's heading home.
-local function maintenance_loop()
-  local timer = os.startTimer(15)
-  local redraw_timer
-  while true do
-    local ev = { os.pullEvent() }
-    if ev[1] == "redraw" and not redraw_timer then
-      redraw_timer = os.startTimer(1)
-    elseif ev[1] == "timer" and ev[2] == log_timer then
-      log_timer = nil
-      upload_quarry_log()
-    elseif ev[1] == "timer" and ev[2] == redraw_timer then
-      redraw_timer = nil
-      draw_all(false)
-    elseif ev[1] == "timer" and ev[2] == timer then
-      timer = os.startTimer(started and 15 or 60) -- (between runs: once a minute)
-      if started and (stop_requested or finished) then
-        for lane, m in pairs(miners) do
-          if stopped[lane] and not m.stop_heard and not (m.home and m.confirmed)
-              and os.clock() - (m.stop_sent or 0) >= 120 then
-            tell_stop(lane)
-          end
-        end
-      end
-      draw_all(false)
+-- During a run, every 15 s: clocks on the dashboard, and orders nobody
+-- confirmed. Between runs this sleeps.
+local function maintain()
+  for lane, m in pairs(miners) do
+    local o = m.order
+    if o and os.clock() - o.at >= o.wait then
+      o.at, o.wait = os.clock(), math.min(o.wait * 2, 600)
+      queue_send(m.id, o.msg, PROTOCOL)
+    elseif not o and not m.home and os.clock() - math.max(m.seen or program_start, m.asked or 0) >= 900 then
+      -- (it should say something every 10 minutes: maybe its "finished" got lost)
+      m.asked = os.clock()
+      queue_send(m.id, { cmd = "who" }, PROTOCOL)
     end
   end
 end
 
 local function run_update()
   add_log("control", "Downloading the newest programs from GitHub...")
-  draw_all(true)
-  local ok, err = download_update()
-  term.clear()
-  forget_screen(term)
-  if not ok then
-    add_log("control", err)
-  elseif started then
-    add_log("control", "Update downloaded: it installs when this run is over.")
+  local ok, why = download()
+  if not ok then add_log("control", why)
+  elseif started then add_log("control", "Update " .. why .. " downloaded: it installs when this run is over.")
   else
-    add_log("control", "Update downloaded: installing and restarting everything...")
-    draw_all(true)
+    add_log("control", "Update " .. why .. " downloaded: installing and restarting everything...")
     apply_update()
   end
 end
 
--- SAVE on the settings panel (same as answering the questions after C).
+-- SAVE on the settings panel
 local function save_settings()
-  chunks = math.max(1, panel.chunks)
+  chunks, max_chunks, attack = panel.chunks, panel.max, panel.attack
+  settings.set("quarry.rings", chunks)
+  settings.set("quarry.max_chunks", max_chunks)
+  settings.set("quarry.attack", attack)
+  settings.save()
   if panel.reset then
     mined = {}
     save_map()
     add_log("control", "Map cleared: every chunk gets checked again.")
   end
-  local f = fs.open(SETTINGS_FILE, "w")
-  f.write(chunks .. "\n")
-  f.close()
   build_plan()
-  save_run()
-  add_log("control", "Settings saved: mine up to ring " .. chunks .. ".")
+  add_log("control", string.format("Settings: rings 1-%d (%d chunks must be loaded), limit %d chunks, attacking %s.",
+    chunks, needed_chunks(chunks), max_chunks, attack and "ON" or "off"))
+end
+
+local function open_panel()
+  if started then return end
+  local n = 0
+  for _ in pairs(mined) do n = n + 1 end
+  panel = { chunks = chunks, max = max_chunks, attack = attack, mined = n }
+end
+
+local function confirm() -- (the button turns back after 5 s)
+  os.startTimer(5.1)
+  return os.clock() + 5
 end
 
 local function touched(name)
-  if name == "start" then
-    panel = nil
-    do_start()
-  elseif name == "stop" then
-    confirm_stop_until = os.clock() + 5
-  elseif name == "confirm_stop" then
-    confirm_stop_until = 0
-    do_stop()
-  elseif name == "recall" then
-    confirm_recall_until = os.clock() + 5
-  elseif name == "confirm_recall" then
-    confirm_recall_until = 0
-    do_recall()
-  elseif name == "update" then
-    confirm_update_until = os.clock() + 5
-  elseif name == "confirm_update" then
-    confirm_update_until = 0
-    run_update()
-  elseif name == "logs" then
-    collect_logs()
-  elseif name == "settings" and not started then
-    if panel then
-      panel = nil
-    else
-      local n = 0
-      for _ in pairs(mined) do n = n + 1 end
-      panel = { chunks = chunks, mined = n }
-    end
-  elseif name == "cancel" then
-    panel = nil
-  elseif name == "save" and panel then
-    save_settings()
-    panel = nil
+  if name == "start" then do_start()
+  elseif name == "stop" then confirm_stop_until = confirm()
+  elseif name == "confirm_stop" then confirm_stop_until = 0; do_stop()
+  elseif name == "recall" then confirm_recall_until = confirm()
+  elseif name == "confirm_recall" then confirm_recall_until = 0; do_recall()
+  elseif name == "update" then confirm_update_until = confirm()
+  elseif name == "confirm_update" then confirm_update_until = 0; os.queueEvent("run_update")
+  elseif name == "logs" then collect_logs()
+  elseif name == "settings" then open_panel()
   elseif panel then
-    if name == "reset" then panel.confirm_reset = true
-    elseif name == "reset2" then panel.reset, panel.confirm_reset, panel.mined = true, nil, 0 end
+    if name == "cancel" then panel = nil
+    elseif name == "save" then save_settings(); panel = nil
+    elseif name == "attack" then panel.attack = not panel.attack
+    elseif name == "reset" then panel.confirm_reset = true
+    elseif name == "reset2" then panel.reset, panel.confirm_reset, panel.mined = true, nil, 0
+    end
     local key, amount = name:match("^([cm])([%-%+]%d+)$")
-    if key == "c" then panel.chunks = math.max(1, panel.chunks + tonumber(amount)) end
+    if key == "c" then panel.chunks = math.max(1, math.min(20, panel.chunks + tonumber(amount)))
+    elseif key == "m" then panel.max = math.max(1, panel.max + tonumber(amount)) end
   end
 end
 
-local function ui_loop()
+-- Main ----------------------------------------------------------------------
+-- One loop for everything that happens; what it changes is saved and drawn
+-- once at the end of each round.
+local function main_loop()
+  local maintain_timer = started and os.startTimer(MAINTAIN)
   while true do
-    local ev = { os.pullEvent() }
-    local e = ev[1]
-    if e == "key" then
-      if ev[2] == keys.enter then
-        do_start()
-      elseif ev[2] == keys.s then
-        do_stop()
-      elseif ev[2] == keys.q and (not started or all_stopped()) then
-        return
-      elseif ev[2] == keys.u then
-        run_update()
-      elseif ev[2] == keys.l then
-        collect_logs()
-      elseif ev[2] == keys.c and not started then
-        local h = fs.open(ASK_FILE, "w")
-        h.write("ask for the settings on the next boot\n")
-        h.close()
-        os.reboot()
+    if run_changed then write_run() end
+    draw_if_due()
+    local e, a, b, c = os.pullEvent()
+    if e == "rednet_message" then
+      if type(b) == "table" then
+        if c == STATUS_PROTOCOL and b.cmd == "status" and type(b.id) == "number" then miner_status(a, b); redraw()
+        elseif c == STATUS_PROTOCOL and b.cmd == "service" then service_status(a, b); redraw()
+        elseif c == DEPLOY_PROTOCOL then hand_out(a, b); redraw() end
       end
-      draw_all(true)
+    elseif e == "timer" then
+      if a == draw_timer then draw_timer = nil
+      elseif a == log_timer then log_timer = nil; os.queueEvent("upload_quarry_log")
+      elseif a == maintain_timer then
+        maintain_timer = started and os.startTimer(MAINTAIN)
+        maintain()
+        redraw()
+      elseif (confirm_stop_until > 0 and os.clock() >= confirm_stop_until)
+          or (confirm_recall_until > 0 and os.clock() >= confirm_recall_until)
+          or (confirm_update_until > 0 and os.clock() >= confirm_update_until) then
+        if os.clock() >= confirm_stop_until then confirm_stop_until = 0 end
+        if os.clock() >= confirm_recall_until then confirm_recall_until = 0 end
+        if os.clock() >= confirm_update_until then confirm_update_until = 0 end
+        redraw()
+      end
+    elseif e == "maintain" then maintain_timer = maintain_timer or os.startTimer(MAINTAIN)
+    elseif e == "logged" then redraw()
+    elseif e == "key" then
+      if a == keys.enter then do_start()
+      elseif a == keys.s then do_stop()
+      elseif a == keys.q then return
+      elseif a == keys.u then os.queueEvent("run_update")
+      elseif a == keys.l then collect_logs()
+      elseif a == keys.c then open_panel() end
+      redraw()
     elseif e == "monitor_touch" then
-      local x, y = ev[3], ev[4]
-      for _, b in ipairs(buttons) do
-        if y >= b.y and y <= (b.y2 or b.y) and x >= b.x1 and x <= b.x2 then
-          touched(b.name)
+      for _, btn in ipairs(buttons) do
+        if c >= btn.y and c <= (btn.y2 or btn.y) and b >= btn.x1 and b <= btn.x2 then
+          touched(btn.name)
           break
         end
       end
-      draw_all(true)
+      redraw()
     elseif e == "monitor_resize" or e == "peripheral" or e == "peripheral_detach" then
-      find_monitor()
-      draw_all(true)
+      new_monitor = true
+      redraw()
     end
   end
 end
 
-find_monitor()
-deploy_log = function(text) add_log("control", text) end
-if update_staged() and not (resumed and started) then
+-- Things that wait for the internet, beside the main loop
+local function web_loop()
+  while true do
+    local e = os.pullEvent()
+    if e == "run_update" then run_update(); os.queueEvent("logged")
+    elseif e == "upload_quarry_log" then upload_quarry_log(); os.queueEvent("logged") end
+  end
+end
+
+if update_staged() and not started then
   add_log("control", "Installing the downloaded update...")
-  draw_all(true)
   apply_update()
 end
-if resumed and started then
-  add_log("control", "Restarted: resuming the run (" .. where_text() .. ").")
-  check_all_home()
-elseif resumed then
-  add_log("control", "Restarted: kept the lanes registered before the restart.")
-else
-  add_log("control", "Controller ready (rings 1-" .. chunks .. ", down to bedrock). Waiting for lanes.")
-end
-if not mon then add_log("control", "No monitor found - attach an Advanced Monitor for the dashboard.") end
+if started then add_log("control", "Restarted: resuming the run (" .. where_text() .. ").")
+else add_log("control", "Ready (rings 1-" .. chunks .. "). Waiting for lanes.") end
+if not find_monitor_name() then add_log("control", "No monitor found: attach an Advanced Monitor for the dashboard.") end
 term.clear()
-forget_screen(term)
-draw_all(true)
--- Turtles keep quiet between runs: ask who's out there (we may have been
--- restarted on our own, with nobody saying hello since).
+redraw()
+-- After a restart: ask who's out there. Everybody answers in their own second.
 queue_send(nil, { cmd = "who" }, PROTOCOL)
-parallel.waitForAny(network_loop, ui_loop, deploy_server, sender_loop, maintenance_loop)
-draw_all(true)
+parallel.waitForAny(main_loop, sender_loop, web_loop)
 
 term.setBackgroundColor(colors.black)
 term.setTextColor(colors.white)
 term.clear()
-forget_screen(term)
 term.setCursorPos(1, 1)
-if started and not all_stopped() then
-  print("Controller closed in the middle of a run. Run it")
-  print("again to carry on (the run is saved).")
-else
-  print("Controller closed. Run it again for the next run.")
-end
-print("Log saved in " .. LOG_FILE .. " (view it with: edit " .. LOG_FILE .. ")")
+print("Closed. " .. (started and "The run is saved: run " .. PROGRAM .. " again to carry on." or ""))
